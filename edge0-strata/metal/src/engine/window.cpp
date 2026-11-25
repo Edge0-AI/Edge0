@@ -1016,10 +1016,17 @@ void Window::latent_routed(std::vector<mtl::Dispatch>& ds, int layer, int ntok) 
         run("latent_group_reduce", {mtl::Arg::B(latent_labels_, label_offset), mtl::Arg::B(ids_),
              mtl::Arg::B(wts_), mtl::Arg::B(latent_down_), mtl::Arg::B(latent_d_),
              mtl::Arg::B(latent_group_active_)}, (group_rows * args.latent + 127) / 128, 1);
-        const char* u_kernel = du8 ? (verify ? "latent_group_u_q8_4" : narrow ? "latent_group_u_q8_8" : "latent_group_u_q8")
-                                   : (verify ? "latent_group_u_4" : narrow ? "latent_group_u_8" : "latent_group_u");
-        run(u_kernel, {u_weights, mtl::Arg::B(latent_d_),
-             mtl::Arg::B(latent_group_active_), mtl::Arg::B(ye_)}, args.hidden / gate_rows, group_rows);
+        if (ntok > 1 && verify) {
+            // Multi-token U projection: read each group's U weight matrix once across all active tokens.
+            const char* u_kernel = du8 ? "latent_group_u_mt_q8_8" : "latent_group_u_mt_8";
+            run(u_kernel, {u_weights, mtl::Arg::B(latent_d_),
+                 mtl::Arg::B(latent_group_active_), mtl::Arg::B(ye_)}, args.hidden / 16, args.groups);
+        } else {
+            const char* u_kernel = du8 ? (verify ? "latent_group_u_q8_4" : narrow ? "latent_group_u_q8_8" : "latent_group_u_q8")
+                                       : (verify ? "latent_group_u_4" : narrow ? "latent_group_u_8" : "latent_group_u");
+            run(u_kernel, {u_weights, mtl::Arg::B(latent_d_),
+                 mtl::Arg::B(latent_group_active_), mtl::Arg::B(ye_)}, args.hidden / gate_rows, group_rows);
+        }
     } else {
         run(du8 ? "latent_u_q8" : "latent_u", {u_weights, mtl::Arg::B(latent_labels_, label_offset),
              mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::B(latent_down_),

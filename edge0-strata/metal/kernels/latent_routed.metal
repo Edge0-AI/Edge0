@@ -179,6 +179,76 @@ kernel void latent_group_u(device const uchar* weights [[buffer(0)]],
     if (lane % Lanes == 0) output[slot * a.hidden + row] = y;
 }
 
+// Multi-token U projection: grid.y = groups (8). Reads U[group][row] ONCE and
+// applies it to all active tokens in the verify window (n_tok <= 8), cutting U
+// DRAM traffic by up to n_tok x with exact fp32 accumulation.
+template <int Format, int Lanes>
+kernel void latent_group_u_mt(device const uchar* weights [[buffer(0)]],
+                              device const float* group_rows [[buffer(1)]],
+                              device const uint* active [[buffer(2)]],
+                              device float* output [[buffer(3)]],
+                              constant LatentRoutedArgs& a [[buffer(4)]],
+                              uint2 tg [[threadgroup_position_in_grid]],
+                              ushort sg [[simdgroup_index_in_threadgroup]],
+                              ushort lane [[thread_index_in_simdgroup]]) {
+    const uint group = tg.y;
+    const uint row = (4 * tg.x + sg) * (32 / Lanes) + lane / Lanes;
+    if (row >= a.hidden) return;
+    const uint li = lane % Lanes;
+    const uint ntok = a.n_tok;
+    uint active_mask = 0u;
+    for (uint t = 0; t < ntok; ++t) {
+        if (active[t * a.groups + group]) active_mask |= (1u << t);
+    }
+    if (active_mask == 0u) {
+        if (li == 0) {
+            for (uint t = 0; t < ntok; ++t) output[(t * a.groups + group) * a.hidden + row] = 0.0f;
+        }
+        return;
+    }
+    float acc[8];
+    for (uint t = 0; t < ntok; ++t) acc[t] = 0.0f;
+    device const uchar* w = weights + ulong(group * a.hidden + row) * a.u_row;
+    const uint n_units = a.latent / 32;
+    if (Format == T_Q8_0) {
+        for (uint unit = li; unit < n_units; unit += Lanes) {
+            device const uchar* b = w + unit * 34;
+            const float sc = float(*(device const half*)b);
+            device const ushort* p = (device const ushort*)(b + 2);
+            half4 q[8];
+            for (uint k = 0; k < 8; ++k) {
+                const char2 c0 = as_type<char2>(p[2 * k]);
+                const char2 c1 = as_type<char2>(p[2 * k + 1]);
+                q[k] = half4(half(c0.x), half(c0.y), half(c1.x), half(c1.y));
+            }
+            for (uint t = 0; t < ntok; ++t) {
+                if (!(active_mask & (1u << t))) continue;
+                device const float4* xp4 = (device const float4*)(group_rows + (t * a.groups + group) * a.latent + unit * 32);
+                float4 s = float4(0.0f);
+                for (uint k = 0; k < 8; ++k) s = fma(float4(q[k]), xp4[k], s);
+                acc[t] = fma(sc, (s.x + s.y) + (s.z + s.w), acc[t]);
+            }
+        }
+    } else {
+        threadgroup uint table[1];
+        for (uint unit = li; unit < n_units; unit += Lanes) {
+            float codes[32];
+            const float sc = deq<Format>(w + unit * fmt<Format>::BB, 0, codes, table);
+            for (uint t = 0; t < ntok; ++t) {
+                if (!(active_mask & (1u << t))) continue;
+                device const float* x = group_rows + (t * a.groups + group) * a.latent + unit * 32;
+                float dot = 0.0f;
+                for (uint j = 0; j < 32; ++j) dot = fma(codes[j], x[j], dot);
+                acc[t] = fma(sc, dot, acc[t]);
+            }
+        }
+    }
+    for (uint t = 0; t < ntok; ++t) {
+        const float v = (active_mask & (1u << t)) ? lane_sum<Lanes>(acc[t]) : 0.0f;
+        if (li == 0) output[(t * a.groups + group) * a.hidden + row] = v;
+    }
+}
+
 template [[host_name("latent_gate_up")]] kernel decltype(latent_gate_up<32>) latent_gate_up<32>;
 template [[host_name("latent_down")]] kernel decltype(latent_down<32>) latent_down<32>;
 // Split SIMD-groups into independent rows to avoid inactive lanes in narrow dots.
@@ -190,7 +260,9 @@ template [[host_name("latent_down_4")]] kernel decltype(latent_down<4>) latent_d
     template [[host_name("latent_u" S)]] kernel decltype(latent_u<F>) latent_u<F>; \
     template [[host_name("latent_group_u" S)]] kernel decltype(latent_group_u<F, 32>) latent_group_u<F, 32>; \
     template [[host_name("latent_group_u" S "_8")]] kernel decltype(latent_group_u<F, 8>) latent_group_u<F, 8>; \
-    template [[host_name("latent_group_u" S "_4")]] kernel decltype(latent_group_u<F, 4>) latent_group_u<F, 4>;
+    template [[host_name("latent_group_u" S "_4")]] kernel decltype(latent_group_u<F, 4>) latent_group_u<F, 4>; \
+    template [[host_name("latent_group_u_mt" S "_8")]] kernel decltype(latent_group_u_mt<F, 8>) latent_group_u_mt<F, 8>; \
+    template [[host_name("latent_group_u_mt" S "_4")]] kernel decltype(latent_group_u_mt<F, 4>) latent_group_u_mt<F, 4>;
 LATENT_U(T_Q4_0, "")
 LATENT_U(T_Q8_0, "_q8")
 
