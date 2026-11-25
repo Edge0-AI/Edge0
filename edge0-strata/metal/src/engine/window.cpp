@@ -1069,7 +1069,10 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
         } else if (!wb && ty == ref::Q8_0) {
             if (n_in == N && n_out == n_vocab_) { L = 1; Rr = 1; S = 2; K = 1; }
             else if (n_in == 6144 && n_out == N) { L = 16; Rr = 2; S = 4; K = 1; }
-            else if (n_in == N && n_out >= 10240) { L = 8; Rr = 2; S = 4; K = 1; }
+            else if (n_in == N && n_out >= 10240) {
+                if (!m5_layout()) { L = 8; Rr = 2; S = 4; K = 1; }
+                else              { L = 8; Rr = 1; S = 8; K = 1; }
+            }
             else if (n_in == N && n_out == 6144) { L = 8; Rr = 2; S = 4; K = 1; }
             else if (n_in == N && n_out == 640) { L = 32; Rr = 2; S = 4; K = 1; }
         }
