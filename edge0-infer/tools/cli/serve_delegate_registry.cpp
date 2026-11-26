@@ -451,6 +451,23 @@ Json expand_template(const Json& config_template, const Registration& registrati
         config.erase("prepare");
     }
     if (prepare) *prepare = std::move(steps);
+    // Auto-enable vision when the strata-vision binary and model mmproj + skeleton are all present.
+    if (!config.contains("vision")) {
+        std::error_code ec;
+        const auto vision_exe = options.strata_dir / "build-vision" / "bin" /
+            (platform == Platform::windows ? "strata-vision.exe" : "strata-vision");
+        const auto mmproj = options.model / "mmproj-BF16.gguf";
+        const auto skeleton = options.model / "model-skeleton.gguf";
+        if (fs::is_regular_file(vision_exe, ec) && fs::is_regular_file(mmproj, ec) && fs::is_regular_file(skeleton, ec)) {
+            config["vision"] = {
+                {"exe", vision_exe.string()},
+                {"mmproj", mmproj.string()},
+                {"model", skeleton.string()},
+                {"gpu", true},
+                {"max_tokens", 1024},
+            };
+        }
+    }
     return config;
 }
 

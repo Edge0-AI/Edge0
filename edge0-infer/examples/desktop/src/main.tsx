@@ -31,6 +31,7 @@ import './theme.css';
 import './style.css';
 type Page = 'chat' | 'models' | 'status' | 'service' | 'settings';
 interface RunningService { url: string; pid: number; memory_warning?: string | null; }
+interface AttachedService { url: string; pid: number; model: string; }
 interface Model { id: string; context_length?: number; capabilities: { thinking: boolean; thinking_default: boolean }; }
 /** A finished download stores its directory in the on-disk assets list. Take that list, leave every
  *  other field as the page currently holds it (including edits not saved yet), then inspect. */
@@ -88,6 +89,29 @@ export function App() {
       if (totals?.version === 1 && totals.instances && totals.baselines) { totalsRef.current = totals; setSavedTotals(totals); }
       changeConversation(newConversation(next.system_prompt));
       if (next.executable) await inspect(next);
+      // Re-attach to a background service left running by a previous session without interrupting it.
+      const attached = await invoke<AttachedService | null>('attach_service').catch(() => null);
+      if (active && attached) {
+        try {
+          const modelsResp = await fetch(attached.url + '/v1/models');
+          if (modelsResp.ok) {
+            const selected: Model | undefined = (await modelsResp.json()).data?.[0];
+            if (active && selected?.capabilities) {
+              runtimeSettings.current = next;
+              setActivePath(attached.model);
+              setModel(selected);
+              setService({ url: attached.url, pid: attached.pid });
+              const statusResp = await fetch(attached.url + '/status').catch(() => undefined);
+              if (active && statusResp?.ok) {
+                const st: EngineStatus = await statusResp.json();
+                setStatus(st);
+              }
+            }
+          }
+        } catch {
+          // Service not reachable on HTTP yet; leave stopped so user can start or stop.
+        }
+      }
     }).catch(report).finally(() => { if (active) setInitializing(false); });
     return () => { active = false; controller.current?.abort(); settingsWrites.current.cancel(); };
   }, []);
@@ -185,7 +209,7 @@ export function App() {
     {page === 'chat' && <Chat conversation={conversation} phase={phase} loaded={loaded} model={model?.id ?? ''} device={settings.device} capacity={model?.context_length} supported={model?.capabilities.thinking ?? false} draft={draft} setDraft={setDraft} send={send} stop={stop} newThinking={thinking => changeConversation({ ...conversation, thinking })} reasoningExpanded={(index, expanded) => { const next = { ...conversationRef.current, messages: conversationRef.current.messages.map((message, i) => i === index ? { ...message, reasoningExpanded: expanded } : message) }; changeConversation(next); if (!busy) remember(next); }} edit={(index, text) => { if (!disabled) void generate(editAndResend(conversationRef.current.messages, index, text)); }} redo={() => { if (!disabled) void generate(regenerate(conversationRef.current.messages)); }} copy={text => void copy(text)} models={() => setPage('models')}/>}
     {page === 'models' && <Models assets={assets} activePath={loaded ? activePath : undefined} capacity={model?.context_length} disabled={disabled} load={path => void select(path)} unload={() => void stopService()} chat={() => setPage('chat')} refresh={() => { void inspect().catch(report); }} add={() => void addLocation()} remove={path => void removeLocation(path)} download={downloads ? { platform: downloads.platform, saveDirectory: downloads.save_directory, jobs: downloads.jobs, measure: measureDownload, disk: diskFree, start: startDownload, pause: pauseDownload, remove: deleteDownload, browse: () => pick(true), report } : undefined}/>}
     {page === 'status' && <Status status={status} live={loaded} allTime={aggregateTotals(savedTotals)} reset={() => keepTotals(resetTotals(totalsRef.current))}/>}
-    {page === 'service' && <Service status={status} running={loaded} disabled={disabled} lan={settings.lan_access} token={token} device={settings.device} health={health} restart={() => { const current = conversationRef.current; void select(activePath, current).then(() => setPage('service')); }} stop={() => void stopService()} toggle={() => void network()} newToken={() => void network(true)} copy={text => void copy(text)} check={() => void healthCheck()}/>}
+    {page === 'service' && <Service status={status} running={loaded} disabled={disabled} lan={settings.lan_access} token={token} device={settings.device} health={health} assets={assets} activePath={loaded ? activePath : undefined} port={settings.port} keepInBackground={settings.keep_running_in_background} load={path => { const current = conversationRef.current; void select(path, current).then(() => setPage('service')); }} toggleBackground={() => updateSettings({ ...settingsRef.current, keep_running_in_background: !settingsRef.current.keep_running_in_background })} restart={() => { const current = conversationRef.current; void select(activePath, current).then(() => setPage('service')); }} stop={() => void stopService()} toggle={() => void network()} newToken={() => void network(true)} copy={text => void copy(text)} check={() => void healthCheck()}/>}
     {page === 'settings' && <SettingsPage settings={settings} port={portText} disabled={disabled} update={updateSettings} setPort={text => { setPortText(text); const valid = validateServerPort(text); if (valid.valid) updateSettings({ ...settingsRef.current, port: valid.port }); }} browse={() => { void pick(false).then(path => { if (path) updateSettings({ ...settingsRef.current, executable: path }); }).catch(report); }} context={{ draft: contextText, change: changeContext, running: loaded && runtimeSettings.current ? { model: model.id, setting: runtimeSettings.current.context ?? null, length: model.context_length } : undefined, reload: reloadModel }}/>}
   </section></div></LangProvider>;
 }

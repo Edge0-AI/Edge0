@@ -6,7 +6,9 @@ pub struct Lifetime;
 pub fn default_device() -> &'static str {
     "metal"
 }
-pub fn configure(_: &mut Command) -> Result<(), String> {
+pub fn configure(command: &mut Command) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
     Ok(())
 }
 pub fn attach(_: &Child) -> Result<Lifetime, String> {

@@ -143,12 +143,18 @@ async fn disk_free(path: String) -> Result<download::DiskReport, String> {
 #[tauri::command]
 async fn load_settings(state: tauri::State<'_, Arc<Manager>>) -> Result<Settings, String> {
     let manager = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        manager.recover()?;
-        manager.settings()
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || manager.settings())
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn attach_service(
+    state: tauri::State<'_, Arc<Manager>>,
+) -> Result<Option<service::AttachedService>, String> {
+    let manager = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || manager.attach())
+        .await
+        .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 fn save_settings(state: tauri::State<'_, Arc<Manager>>, settings: Settings) -> Result<(), String> {
@@ -206,6 +212,13 @@ fn state_directories<E>(
         _ => Ok((data()?, config()?)),
     }
 }
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_http::init())
@@ -237,13 +250,63 @@ pub fn run() {
                     }
                 });
             }
-            app.manage(manager);
+            app.manage(manager.clone());
             app.manage(downloads);
             app.manage(storage::Store::new(config, home));
+            // Menu bar / system tray icon so the user can reopen the window or stop the background service.
+            let show_item =
+                tauri::menu::MenuItem::with_id(app, "show", "Open Edge0 Chat", true, None::<&str>)?;
+            let stop_item =
+                tauri::menu::MenuItem::with_id(app, "stop", "Stop Service", true, None::<&str>)?;
+            let quit_item =
+                tauri::menu::MenuItem::with_id(app, "quit", "Quit Edge0 Chat", true, None::<&str>)?;
+            let menu =
+                tauri::menu::Menu::with_items(app, &[&show_item, &stop_item, &quit_item])?;
+            let mut tray = tauri::tray::TrayIconBuilder::with_id("main-tray")
+                .menu(&menu)
+                .tooltip("Edge0 Chat")
+                .show_menu_on_left_click(false)
+                .on_menu_event(move |app, event| match event.id.as_ref() {
+                    "show" => show_main_window(app),
+                    "stop" => {
+                        let mgr = app.state::<Arc<Manager>>().inner().clone();
+                        std::thread::spawn(move || {
+                            let _ = mgr.stop();
+                        });
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let tauri::tray::TrayIconEvent::Click {
+                        button: tauri::tray::MouseButton::Left,
+                        button_state: tauri::tray::MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            let _ = tray.build(app)?;
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let manager = window.state::<Arc<Manager>>();
+                if manager.keep_running_in_background() {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             load_settings,
+            attach_service,
             save_settings,
             inspect_assets,
             start_service,
@@ -269,6 +332,11 @@ pub fn run() {
         .expect("Failed to initialize Edge0 Chat");
     let shutdown = Arc::new(AtomicU8::new(0));
     app.run(move |handle, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = event {
+            show_main_window(handle);
+            return;
+        }
         // Native application termination can deliver Exit without ExitRequested.
         // The event loop is already closing, so this fallback must join cleanup
         // synchronously instead of dispatching another event-loop exit request.
@@ -276,7 +344,12 @@ pub fn run() {
             if let Some(downloads) = handle.try_state::<Arc<download::DownloadHub>>() {
                 downloads.pause_all();
             }
-            let _ = handle.state::<Arc<Manager>>().shutdown();
+            let manager = handle.state::<Arc<Manager>>();
+            if manager.keep_running_in_background() {
+                manager.detach();
+            } else {
+                let _ = manager.shutdown();
+            }
             shutdown.store(2, Ordering::SeqCst);
             return;
         }
@@ -293,11 +366,16 @@ pub fn run() {
             let shutdown = shutdown.clone();
             let manager = handle.state::<Arc<Manager>>().inner().clone();
             let downloads = handle.state::<Arc<download::DownloadHub>>().inner().clone();
+            let keep_bg = manager.keep_running_in_background();
             manager.begin_shutdown();
             let handle = handle.clone();
             std::thread::spawn(move || {
                 downloads.pause_all();
-                let _ = manager.stop();
+                if keep_bg {
+                    manager.detach();
+                } else {
+                    let _ = manager.stop();
+                }
                 shutdown.store(2, Ordering::SeqCst);
                 handle.exit(0);
             });

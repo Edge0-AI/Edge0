@@ -144,6 +144,11 @@ build() {
         -DMETAL_CPP_DIR="$ST_SRC/third_party/metal-cpp" -DSTRATA_GGML_DIR="$ST_SRC/third_party/llama.cpp" "${flags[@]}" >/dev/null
     cmake --build "$ST_SRC/build-metal" --target strata >/dev/null
 
+    step "strata-vision (Metal)"
+    cmake -S "$ST_SRC/tools/vision" -B "$ST_SRC/build-vision" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DLLAMA_DIR="$ST_SRC/third_party/llama.cpp" "${flags[@]}" >/dev/null
+    cmake --build "$ST_SRC/build-vision" --target strata-vision >/dev/null
+
     step "Edge0 Chat"
     local DESKTOP=$SRC/edge0-infer/examples/desktop
     (cd "$DESKTOP" && npm ci --offline --cache "$CACHE/npm" --no-audit --no-fund --loglevel=error >/dev/null)
@@ -167,8 +172,9 @@ build() {
     mkdir -p "$BUILD_ROOT/strata-files"
     git -C "$SRC" archive "$sha" -- "${STRATA_FILES[@]}" | tar -x -C "$BUILD_ROOT/strata-files"
     ditto "$BUILD_ROOT/strata-files/edge0-strata" "$st"
-    mkdir -p "$st/build-metal/metal/kernels" "$st/build-metal/metal/engine-msl"
+    mkdir -p "$st/build-metal/metal/kernels" "$st/build-metal/metal/engine-msl" "$st/build-vision/bin"
     install -m 755 "$ST_SRC/build-metal/strata" "$st/build-metal/strata"
+    install -m 755 "$ST_SRC/build-vision/bin/strata-vision" "$st/build-vision/bin/strata-vision"
     # What the engine reads at run time, in the folder it looks in first (metal/src/resource_path.h).
     cp "$ST_SRC"/metal/kernels/*.metal "$st/build-metal/metal/kernels/"
     cp "$ST_SRC"/metal/src/engine/msl/* "$st/build-metal/metal/engine-msl/"

@@ -9,7 +9,7 @@ name = "edge0_chat_desktop"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
-tauri = { version = "=2.12.5", features = [] }
+tauri = { version = "=2.12.5", features = ["tray-icon"] }
 # native-tls only: the OS certificate store, no rustls, and no system-proxy so loopback serve stays direct.
 tauri-plugin-http = { version = "=2.8.3", default-features = false, features = ["native-tls"] }
 serde = { version = "=1.0.229", features = ["derive"] }
