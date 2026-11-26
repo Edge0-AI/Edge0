@@ -141,6 +141,17 @@ async fn disk_free(path: String) -> Result<download::DiskReport, String> {
     blocking(move || download::DownloadHub::disk(&path)).await
 }
 #[tauri::command]
+fn lan_address() -> Option<String> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:80").ok()?;
+    match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => {
+            Some(ip.to_string())
+        }
+        _ => None,
+    }
+}
+#[tauri::command]
 async fn load_settings(state: tauri::State<'_, Arc<Manager>>) -> Result<Settings, String> {
     let manager = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || manager.settings())
@@ -305,6 +316,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            lan_address,
             load_settings,
             attach_service,
             save_settings,

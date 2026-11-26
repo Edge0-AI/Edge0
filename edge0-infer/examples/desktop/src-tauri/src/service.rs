@@ -36,6 +36,10 @@ pub const SETTINGS_VERSION: u32 = 1;
 /// Where the engine comes from: the edge0-infer shipped with this app (no path is stored) or a path the user chose.
 pub const ENGINE_BUILTIN: &str = "builtin";
 pub const ENGINE_CUSTOM: &str = "custom";
+pub const DEFAULT_PORT: u16 = 18082;
+fn default_port() -> Option<u16> {
+    Some(DEFAULT_PORT)
+}
 fn default_true() -> bool {
     true
 }
@@ -50,7 +54,7 @@ pub struct Settings {
     pub device: String,
     #[serde(default)]
     pub prefill_device: String,
-    #[serde(default)]
+    #[serde(default = "default_port")]
     pub port: Option<u16>,
     /// Context length in tokens passed to `serve --context`; `None` keeps the model's own length.
     #[serde(default)]
@@ -88,7 +92,7 @@ impl Default for Settings {
             assets: vec![],
             device: platform::default_device().into(),
             prefill_device: String::new(),
-            port: None,
+            port: Some(DEFAULT_PORT),
             context: None,
             theme: "system".into(),
             language: "system".into(),
@@ -291,7 +295,10 @@ pub fn arguments_for(settings: &Settings, model: &str, delegated: bool) -> Vec<S
     if !delegated {
         args.extend(["--device".into(), settings.device.clone()]);
     }
-    args.extend(["--port".into(), settings.port.unwrap_or(0).to_string()]);
+    args.extend([
+        "--port".into(),
+        settings.port.unwrap_or(DEFAULT_PORT).to_string(),
+    ]);
     if !delegated && !settings.prefill_device.is_empty() {
         args.extend(["--prefill-device".into(), settings.prefill_device.clone()]);
     }
@@ -428,6 +435,9 @@ impl Manager {
             self.store_settings_unlocked(&settings)?;
             trace("settings: migrated a file without settings_version to the built-in engine");
         }
+        if settings.port.is_none() {
+            settings.port = Some(DEFAULT_PORT);
+        }
         Ok(settings)
     }
     fn store_settings_unlocked(&self, settings: &Settings) -> Result<(), String> {
@@ -472,6 +482,9 @@ impl Manager {
             self.store_settings_unlocked(&settings)?;
         }
         self.fill_executable(&mut settings);
+        if settings.port.is_none() {
+            settings.port = Some(DEFAULT_PORT);
+        }
         Ok(settings)
     }
     pub fn save_settings(&self, settings: &Settings) -> Result<(), String> {
@@ -1487,7 +1500,7 @@ mod tests {
                 "--device",
                 "cpu",
                 "--port",
-                "0",
+                "18082",
                 "--prefill-device",
                 "vulkan"
             ]
@@ -1813,7 +1826,7 @@ mod tests {
         fixture.manager.stop().unwrap();
         assert_eq!(
             arguments_for(&fixture.settings, &big_path, true),
-            ["serve", "--model", big_path.as_str(), "--port", "0"]
+            ["serve", "--model", big_path.as_str(), "--port", "18082"]
         );
         let native_args = arguments_for(&fixture.settings, &native.to_string_lossy(), false);
         assert!(
@@ -2289,11 +2302,11 @@ mod tests {
         assert!(folder.validate().unwrap_err().contains("was not found at"));
     }
     #[test]
-    fn port_arguments_preserve_explicit_ports_and_default_to_zero() {
+    fn port_arguments_preserve_explicit_ports_and_default_to_18082() {
         let fixture = Fixture::new();
         let automatic = arguments(&fixture.settings, "ready");
         let index = automatic.iter().position(|arg| arg == "--port").unwrap();
-        assert_eq!(automatic[index + 1], "0");
+        assert_eq!(automatic[index + 1], "18082");
         for port in [1, 8000, 65535] {
             let mut settings = fixture.settings.clone();
             settings.port = Some(port);
@@ -2317,7 +2330,7 @@ mod tests {
         let mut legacy = serde_json::to_value(&fixture.settings).unwrap();
         legacy.as_object_mut().unwrap().remove("port");
         let decoded: Settings = serde_json::from_value(legacy).unwrap();
-        assert_eq!(decoded.port, None);
+        assert_eq!(decoded.port, Some(DEFAULT_PORT));
         let mut explicit = fixture.settings.clone();
         explicit.port = Some(12345);
         fixture.manager.save_settings(&explicit).unwrap();
