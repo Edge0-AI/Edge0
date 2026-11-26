@@ -62,6 +62,11 @@ bool image_keys(const std::vector<ConversationImageKey>& images, size_t tokens) 
 bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t tokens,
                         ConversationStateSizes& z, std::string& error) {
     if (!conversation_session_sizes(g, ss, z, error)) return false;
+#if defined(STRATA_GPU_METAL)
+    if (ss.max_cells < 0 || tokens > (uint64_t) ss.max_cells)
+        return fail(error, "invalid session running-state targets");
+    return true;
+#endif
     if (ss.max_cells < 0 || tokens > (uint64_t) ss.max_cells || (z.gdn && !ss.gdn_state) ||
         (owned_qsa(ss) && !ss.qsa_states)) return fail(error, "invalid session running-state targets");
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
@@ -169,6 +174,15 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const Ses
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     const size_t layers = owned_qsa(ss);
+#if defined(STRATA_GPU_METAL)
+    // Metal Window::checkpoint_save uses 4*4*128 tail bytes per QSA layer and empty block_pos.
+    const size_t metal_tail = (size_t) strata::kernels::qsa_real_shapes().idx_block * (size_t) g.idx_key_dim * sizeof(float);
+    if (c.gdn.size() != z.gdn || c.ple.size() != z.ple ||
+        c.tails.size() != layers * metal_tail || c.dead.size() != layers * z.dead ||
+        !c.block_pos.empty() || !image_keys(c.imgs, c.ids.size()))
+        return fail(error, "invalid checkpoint running-state payload");
+    return true;
+#endif
     if (c.gdn.size() != z.gdn || c.ple.size() != (ss.ple_hist ? z.ple : 0) ||
         c.tails.size() != layers * z.tail || c.dead.size() != layers * z.dead ||
         c.block_pos.size() != layers * z.block_pos || !image_keys(c.imgs, c.ids.size()))
@@ -182,6 +196,13 @@ namespace strata::metal_engine {
 // the running state lives in the Metal decode window (metal/src/engine/window.cpp), not in the session's buffers
 bool window_checkpoint_save(strata::core::ConversationCheckpoint& c, const strata::core::SessionState* ss, std::string& error);
 bool window_checkpoint_restore(const strata::core::ConversationCheckpoint& c, const strata::core::SessionState* ss, std::string& error);
+bool window_kv_bytes(const strata::core::SessionState* ss, int64_t upto, bool include_draft, size_t& bytes, std::string& error);
+bool window_kv_save(std::vector<strata::core::ConversationKv>& kv, const strata::core::SessionState* ss, int64_t upto,
+                    bool include_draft, int64_t unchanged, size_t* reused_bytes, std::string& error);
+bool window_kv_validate(const std::vector<strata::core::ConversationKv>& kv, const strata::core::SessionState* ss,
+                        int64_t upto, bool include_draft, std::string& error);
+bool window_kv_restore(const std::vector<strata::core::ConversationKv>& kv, const strata::core::SessionState* ss,
+                       int64_t upto, bool include_draft, std::string& error);
 }  // namespace strata::metal_engine
 namespace strata::core {
 #endif
@@ -496,6 +517,12 @@ bool conversation_snapshot_bytes(const ConversationView& view, const SessionStat
     for (const auto& c : view.checkpoints)
         if (!metadata_bytes(c, bytes)) return fail(error, "checkpoint byte count overflow");
     const int64_t upto = (int64_t) view.ids.size(); // view_validate bounds this by signed max_cells
+#if defined(STRATA_GPU_METAL)
+    size_t kv_bytes = 0;
+    if (!strata::metal_engine::window_kv_bytes(&ss, upto, draft != nullptr, kv_bytes, error)) return false;
+    if (!add(bytes, kv_bytes)) return fail(error, "overflowing Metal K/V byte estimate");
+    return true;
+#endif
     for (uint64_t i = 0; i < qsa + (draft ? 1 : 0); ++i) {
         const auto& st = i == qsa ? *draft : owned(ss, (size_t) i);
         const size_t n = conversation_kv_bytes(st, g, upto, i != qsa);
@@ -509,6 +536,14 @@ bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const
                                          const QsaState* draft, size_t& bytes, std::string& error) {
     if (!conversation_snapshot_bytes(view, ss, g, draft, bytes, error)) return false;
     if (reuse.kv.empty()) return true;
+#if defined(STRATA_GPU_METAL)
+    if (reuse.unchanged_tokens < 0 || reuse.unchanged_tokens > reuse.captured_tokens ||
+        reuse.unchanged_tokens > int64_t(view.ids.size()))
+        return fail(error, "invalid retained K/V prefix");
+    if (!strata::metal_engine::window_kv_validate(reuse.kv, &ss, reuse.captured_tokens, draft != nullptr, error))
+        return false;
+    return true;
+#endif
     const size_t layers = owned_qsa(ss) + (draft ? 1 : 0);
     if (reuse.kv.size() != layers || reuse.unchanged_tokens < 0 ||
         reuse.unchanged_tokens > reuse.captured_tokens || reuse.unchanged_tokens > int64_t(view.ids.size()))
@@ -586,6 +621,12 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     if (!live_saved) return false;
     const auto p3 = now();
     const int64_t upto = (int64_t) view.ids.size();
+#if defined(STRATA_GPU_METAL)
+    if (!strata::metal_engine::window_kv_save(captured.kv, &ss, upto, draft != nullptr, unchanged, reused_bytes, error))
+        return false;
+    image = std::move(captured);
+    return true;
+#endif
     // STRATA_PARK_ASYNC: the K/V bytes these saves copy (the stage they need; an over-estimate by the kept prefix)
     size_t kv_need = 0;
     for (size_t j = 0; j < layers; ++j) kv_need += conversation_kv_bytes(owned(ss, j), g, upto, true);
@@ -701,15 +742,25 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
         return fail(error, "snapshot from another session layer range");
     const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
     if (!view_validate(view, ss, g, error) || !conversation_checkpoint_validate(image.live, ss, g, error)) return false;
+    const int64_t upto = (int64_t) image.live.ids.size();
+#if defined(STRATA_GPU_METAL)
+    return strata::metal_engine::window_kv_validate(image.kv, &ss, upto, draft != nullptr, error);
+#endif
     const size_t layers = owned_qsa(ss);
     if (image.kv.size() != layers + (draft ? 1 : 0)) return fail(error, "invalid K/V layer count");
-    const int64_t upto = (int64_t) image.live.ids.size();
     for (size_t j = 0; j < layers; ++j)
         if (!conversation_kv_validate(image.kv[j], owned(ss, j), g, upto, true, error)) return false;
     return !draft || conversation_kv_validate(image.kv.back(), *draft, g, upto, false, error);
 }
 
-bool conversation_copy_stream_ready(int device) { return conversation_detail::copy_stream_ready(device); }
+bool conversation_copy_stream_ready(int device) {
+#if defined(STRATA_GPU_METAL)
+    (void) device;
+    return true; // Metal restore uses direct memcpy on unified memory; no CUDA copy stream allocation
+#else
+    return conversation_detail::copy_stream_ready(device);
+#endif
+}
 
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& ss,
                                                    const ModelGeometry& g, const QsaState* draft, std::string& error) {
@@ -719,6 +770,12 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
     if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
     if (!sync(error)) return ConversationRestore::transfer_failed;
     const int64_t upto = (int64_t) image.live.ids.size();
+#if defined(STRATA_GPU_METAL)
+    if (!strata::metal_engine::window_kv_restore(image.kv, &ss, upto, draft != nullptr, error) ||
+        !conversation_checkpoint_restore(image.live, ss, g, error))
+        return ConversationRestore::transfer_failed;
+    return ConversationRestore::restored;
+#endif
     for (size_t j = 0; j < owned_qsa(ss); ++j)
         if (!conversation_kv_restore(image.kv[j], owned(ss, j), g, upto, true, error))
             return ConversationRestore::transfer_failed;
@@ -781,6 +838,11 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
         return ConversationRestore::invalid;
     }
     if (!sync(error)) return ConversationRestore::transfer_failed;
+#if defined(STRATA_GPU_METAL)
+    if (!strata::metal_engine::window_kv_restore(image.kv, &ss, upto, draft != nullptr, error))
+        return ConversationRestore::transfer_failed;
+    return ConversationRestore::restored;
+#endif
     for (size_t j = 0; j < owned_qsa(ss); ++j)
         if (!conversation_kv_restore_prefix(image.kv[j], owned(ss, j), g, captured, upto, true, error))
             return ConversationRestore::transfer_failed;
