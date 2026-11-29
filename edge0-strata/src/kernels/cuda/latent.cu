@@ -124,6 +124,10 @@ void latent_u_grouped(const uint8_t* u_q8, const uint8_t* ylq, const int32_t* id
 // knife-0 (STRATA_LATENT_U_GPU): the CPU share's U computed on the GPU and written straight into parts_.
 // One block per routed row r (like latent_u_k), 8 warps.  A GPU row (r in dst[0..count)) copies hit_out;
 // a CPU row computes U[labels[ids[r]]] . hq[r] with the same dp4a dot as latent_u_k (bit-compatible to ~1e-7).
+// The block first marks, in shared memory, which rows of its group are CPU rows: one pass over the routed rows
+// and one over dst, instead of scanning dst once per row (that scan grew with T^2 and cost 1-10 ms per verify
+// window when every expert is resident, #342).  A block whose group has no CPU row returns before any U read.
+constexpr int kMatvecRowTile = 256;   // rows marked per pass (a verify window holds T*K = 60 rows at T=6)
 __global__ void latent_u_matvec_k(const uint8_t* __restrict__ u_q8, const uint8_t* __restrict__ hq,
                                   const int32_t* __restrict__ ids, const int32_t* __restrict__ labels,
                                   const int32_t* __restrict__ dst, const int32_t* __restrict__ count,
@@ -131,20 +135,35 @@ __global__ void latent_u_matvec_k(const uint8_t* __restrict__ u_q8, const uint8_
     const int g = blockIdx.x;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int hout = (int) (blockIdx.y * (blockDim.x >> 5)) + warp;
+    const bool active = hout < H;   // every warp stays for the block's barriers; only active warps write
     const int nb = ELL / 32, wrow = nb * (fmt == 4 ? 18 : 34);   // Q4DU
     __shared__ int c_shared;
+    __shared__ int cpu_rows;
+    __shared__ uint8_t is_cpu[kMatvecRowTile];
     __shared__ uint8_t hq_s[2016];   // nb*36 = 56*36, ELL=1792 (latent) fixed
     if (threadIdx.x == 0) c_shared = *count;
     __syncthreads();
     const int c = c_shared;
-    if (hout >= H) return;
-    const uint8_t* wb = u_q8 + (size_t) g * (size_t) H * (size_t) wrow + (size_t) hout * (size_t) wrow;
-    for (int r = 0; r < n_entries; ++r) {
-        const int32_t e = ids[r];
-        if (e < 0 || e >= E || labels[e] != g) continue;
-        bool gpu = false;
-        for (int i = 0; i < c; ++i) if (dst[i] == r) { gpu = true; break; }
-        if (gpu) continue;
+    const uint8_t* wb = u_q8 + (size_t) g * (size_t) H * (size_t) wrow + (size_t) (active ? hout : 0) * (size_t) wrow;
+    for (int base = 0; base < n_entries; base += kMatvecRowTile) {
+    const int tile = min(kMatvecRowTile, n_entries - base);
+    if (threadIdx.x == 0) cpu_rows = 0;
+    for (int i = threadIdx.x; i < tile; i += blockDim.x) {
+        const int32_t e = ids[base + i];
+        is_cpu[i] = (e >= 0 && e < E && labels[e] == g) ? 1 : 0;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < c; i += blockDim.x) {
+        const int r = dst[i] - base;
+        if (r >= 0 && r < tile) is_cpu[r] = 0;   // a GPU row: its U came from hit_out
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < tile; i += blockDim.x) if (is_cpu[i]) atomicAdd(&cpu_rows, 1);
+    __syncthreads();
+    if (cpu_rows == 0) { __syncthreads(); continue; }   // block-uniform: this tile has no CPU row of group g
+    for (int rt = 0; rt < tile; ++rt) {
+        if (!is_cpu[rt]) continue;   // block-uniform (shared)
+        const int r = base + rt;
         const uint8_t* x = hq + (size_t) r * (size_t) (nb * 36);
         for (int i = threadIdx.x; i < nb * 36; i += blockDim.x) hq_s[i] = x[i];   // once per block
         __syncthreads();
@@ -166,8 +185,9 @@ __global__ void latent_u_matvec_k(const uint8_t* __restrict__ u_q8, const uint8_
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) facc += __shfl_down_sync(0xffffffffu, facc, off);
-        if (lane == 0) parts[(size_t) r * (size_t) H + hout] = facc;
+        if (active && lane == 0) parts[(size_t) r * (size_t) H + hout] = facc;
         __syncthreads();
+    }
     }
 }
 

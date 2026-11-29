@@ -2768,6 +2768,10 @@ if(STRATA_BUILD_TESTS)
   if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)   # #93: it needs the device dequantizers and a GPU runtime
     add_executable(dequant_bf16_test src/kernels/dequant_bf16_test.cpp)
     target_link_libraries(dequant_bf16_test PRIVATE strata_kernels strata_artifact ${_strata_gpu_runtime_target})
+    # #342: latent_u_matvec writes exactly the CPU rows, with U . hq (synthetic; skips itself without a GPU)
+    add_executable(latent_u_matvec_test src/kernels/latent_u_matvec_test.cpp)
+    target_link_libraries(latent_u_matvec_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME latent_u_matvec_test COMMAND latent_u_matvec_test)
   endif()
 
   add_executable(expert_multi_test src/kernels/cpu/expert_multi_test.cpp)
