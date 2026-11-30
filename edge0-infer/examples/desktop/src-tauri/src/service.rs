@@ -37,8 +37,12 @@ pub const SETTINGS_VERSION: u32 = 1;
 pub const ENGINE_BUILTIN: &str = "builtin";
 pub const ENGINE_CUSTOM: &str = "custom";
 pub const DEFAULT_PORT: u16 = 18082;
+pub const DEFAULT_CONTEXT: u32 = 524288;
 fn default_port() -> Option<u16> {
     Some(DEFAULT_PORT)
+}
+fn default_context() -> Option<u32> {
+    Some(DEFAULT_CONTEXT)
 }
 fn default_true() -> bool {
     true
@@ -57,7 +61,7 @@ pub struct Settings {
     #[serde(default = "default_port")]
     pub port: Option<u16>,
     /// Context length in tokens passed to `serve --context`; `None` keeps the model's own length.
-    #[serde(default)]
+    #[serde(default = "default_context")]
     pub context: Option<u32>,
     pub theme: String,
     /// Interface language: `system` follows the OS, `en` and `ru` pin one. Added after 0.3.x, so it defaults.
@@ -69,6 +73,9 @@ pub struct Settings {
     /// Keep the inference service running in the background when the window closes or the app exits.
     #[serde(default = "default_true")]
     pub keep_running_in_background: bool,
+    /// Preferred model directory to auto-load on startup and highlight as default.
+    #[serde(default)]
+    pub default_model: String,
     /// Last folder chosen in the download dialog. The Settings page does not show it.
     #[serde(default)]
     pub download_directory: String,
@@ -93,13 +100,14 @@ impl Default for Settings {
             device: platform::default_device().into(),
             prefill_device: String::new(),
             port: Some(DEFAULT_PORT),
-            context: None,
+            context: Some(DEFAULT_CONTEXT),
             theme: "system".into(),
             language: "system".into(),
             generation_style: "precise".into(),
             system_prompt: String::new(),
             lan_access: false,
             keep_running_in_background: true,
+            default_model: String::new(),
             download_directory: String::new(),
             partial_downloads: vec![],
             settings_version: SETTINGS_VERSION,
@@ -170,10 +178,10 @@ pub struct Inspection {
 }
 #[derive(Serialize)]
 pub struct Service {
-    url: String,
-    pid: u32,
+    pub url: String,
+    pub pid: u32,
     /// Set when the model left so little commit memory that the first generations may fail to allocate.
-    memory_warning: Option<String>,
+    pub memory_warning: Option<String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CommitMemory {
@@ -262,12 +270,32 @@ struct Managed {
     epoch: u64,
     kind: ManagedKind,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayState {
+    Stopped,
+    Starting,
+    Running,
+}
+struct StartingGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+impl<'a> StartingGuard<'a> {
+    fn enter(counter: &'a std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+impl Drop for StartingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 pub struct Manager {
     directory: PathBuf,
     process: Mutex<Option<Managed>>,
     epoch: AtomicU64,
     closing: AtomicBool,
     detached: AtomicBool,
+    starting: std::sync::atomic::AtomicUsize,
+    last_model: Mutex<Option<String>>,
     start_lock: Mutex<()>,
     settings_lock: Mutex<()>,
     /// The edge0-infer shipped with this app, found once at start-up. Used for this run only and never saved:
@@ -399,6 +427,8 @@ impl Manager {
             epoch: AtomicU64::new(0),
             closing: AtomicBool::new(false),
             detached: AtomicBool::new(false),
+            starting: std::sync::atomic::AtomicUsize::new(0),
+            last_model: Mutex::new(None),
             start_lock: Mutex::new(()),
             settings_lock: Mutex::new(()),
             delegated: Mutex::new(BTreeMap::new()),
@@ -730,6 +760,10 @@ impl Manager {
         ));
         if self.closing.load(Ordering::SeqCst) {
             return Err("The application is shutting down".into());
+        }
+        let _starting_guard = StartingGuard::enter(&self.starting);
+        if let Ok(mut last) = self.last_model.lock() {
+            *last = Some(model.to_string());
         }
         let settings = &self.resolve(settings).map_err(|e| {
             trace(&format!("validate failed: {e}"));
@@ -1086,6 +1120,9 @@ impl Manager {
                 executable: record.executable.clone(),
             },
         });
+        if let Ok(mut last) = self.last_model.lock() {
+            *last = Some(record.model.clone());
+        }
         Ok(Some(AttachedService {
             url: record.url,
             pid: record.pid,
@@ -1121,6 +1158,50 @@ impl Manager {
                     let _ = handle.join();
                 }
             }
+        }
+    }
+    pub fn active_model_name(&self) -> Option<String> {
+        let model = self.last_model.lock().ok()?.clone()?;
+        Path::new(&model)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .or(Some(model))
+    }
+    pub fn resolved_default_model(&self) -> Option<String> {
+        let s = self.settings().ok()?;
+        if !s.default_model.trim().is_empty()
+            && s.assets.iter().any(|a| a == &s.default_model)
+        {
+            return Some(s.default_model);
+        }
+        if let Some(found) = s
+            .assets
+            .iter()
+            .find(|a| a.to_ascii_lowercase().contains("edge0-145b-nvfp4"))
+        {
+            return Some(found.clone());
+        }
+        s.assets.first().cloned()
+    }
+    pub fn configured_models(&self) -> Vec<String> {
+        let mut models = self.settings().map(|s| s.assets).unwrap_or_default();
+        if let Some(def) = self.resolved_default_model() {
+            if let Some(pos) = models.iter().position(|m| m == &def) {
+                let item = models.remove(pos);
+                models.insert(0, item);
+            }
+        }
+        models
+    }
+    pub fn tray_state(&self) -> TrayState {
+        if self.starting.load(Ordering::SeqCst) > 0 {
+            return TrayState::Starting;
+        }
+        if self.status().running {
+            TrayState::Running
+        } else {
+            TrayState::Stopped
         }
     }
     pub fn status(&self) -> Status {
@@ -1489,6 +1570,7 @@ mod tests {
             device: "cpu".into(),
             prefill_device: "vulkan".into(),
             port: None,
+            context: None,
             ..Settings::default()
         };
         assert_eq!(
@@ -1568,6 +1650,7 @@ mod tests {
                 device: "cpu".into(),
                 prefill_device: String::new(),
                 port: None,
+                context: None,
                 ..Settings::default()
             };
             Self {
@@ -2337,16 +2420,18 @@ mod tests {
         assert_eq!(fixture.manager.settings().unwrap().port, Some(12345));
     }
     #[test]
-    fn without_a_context_setting_no_context_argument_is_passed() {
+    fn without_a_context_setting_defaults_to_512k_and_explicit_none_omits_argument() {
         let fixture = Fixture::new();
         let mut legacy = serde_json::to_value(&fixture.settings).unwrap();
         legacy.as_object_mut().unwrap().remove("context");
         let decoded: Settings = serde_json::from_value(legacy).unwrap();
-        assert_eq!(decoded.context, None);
+        assert_eq!(decoded.context, Some(DEFAULT_CONTEXT));
+        let mut model_default = decoded.clone();
+        model_default.context = None;
         for delegated in [false, true] {
-            assert!(!arguments_for(&decoded, "model", delegated).contains(&"--context".into()));
+            assert!(!arguments_for(&model_default, "model", delegated).contains(&"--context".into()));
         }
-        fixture.manager.save_settings(&decoded).unwrap();
+        fixture.manager.save_settings(&model_default).unwrap();
         let saved = fixture.manager.settings().unwrap();
         assert_eq!(saved.context, None);
         assert!(!arguments(&saved, "model").contains(&"--context".into()));

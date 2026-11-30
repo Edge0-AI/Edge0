@@ -1,5 +1,5 @@
 /** Context length choices of the Settings page. `''` is the model default (no `--context`); `custom` takes a number of K. */
-export const contextPresets: [string, string][] = [['', 'Model default'], ['16384', '16K'], ['32768', '32K'], ['65536', '64K'], ['131072', '128K'], ['custom', 'Custom']];
+export const contextPresets: [string, string][] = [['', 'Model default'], ['16384', '16K'], ['32768', '32K'], ['65536', '64K'], ['131072', '128K'], ['262144', '256K'], ['524288', '512K'], ['custom', 'Custom']];
 export interface ContextDraft { choice: string; text: string; }
 export type ContextParse = { ok: true; value: number | null } | { ok: false; error: string };
 const presetValues = contextPresets.map(([value]) => value).filter(value => value !== '' && value !== 'custom');
