@@ -86,6 +86,7 @@
 
 #if defined(STRATA_GPU_METAL)
 // The Metal backend's decode window (metal/src/engine/window.cpp): this file's init/run/commit hand over to it.
+namespace strata::gpu { void* host_view(const void* device_pointer); }
 namespace strata::metal_engine {
 void window_destroy(void* w);
 void* window_create();
@@ -94,9 +95,162 @@ bool window_init(void* w, const strata::core::ModelGeometry& g, strata::core::Se
 bool window_run(void* w, int T, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, std::string& err);
 bool window_commit(void* w, int n_keep, std::string& err);
 bool window_copy_logits(void* w, int t, float* host);
+const float* window_logits(void* w);
 bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& slots, std::string& err);
 bool window_run_slots(void* w, const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err);
 }  // namespace strata::metal_engine
+
+namespace {
+// CPU sampler on Apple Silicon unified memory, aligned with src/kernels/cuda/sampler.cu:
+// penalties -> top_k -> top_p -> min_p -> temperature -> Philox/Gumbel pick.
+inline void metal_philox4x32_round(uint32_t& c0, uint32_t& c1, uint32_t& c2, uint32_t& c3, uint32_t k0, uint32_t k1) {
+    const uint64_t p0 = (uint64_t) 0x9E3779B9u * (uint64_t) c0;
+    const uint64_t p1 = (uint64_t) 0xBB67AE85u * (uint64_t) c2;
+    const uint32_t hi0 = (uint32_t) (p0 >> 32), lo0 = (uint32_t) p0;
+    const uint32_t hi1 = (uint32_t) (p1 >> 32), lo1 = (uint32_t) p1;
+    const uint32_t n0 = hi1 ^ c1 ^ k0;
+    const uint32_t n1 = lo1;
+    const uint32_t n2 = hi0 ^ c3 ^ k1;
+    const uint32_t n3 = lo0;
+    c0 = n0; c1 = n1; c2 = n2; c3 = n3;
+}
+inline float metal_philox_uniform(uint64_t seed, uint64_t counter) {
+    uint32_t c0 = (uint32_t) counter, c1 = (uint32_t) (counter >> 32);
+    uint32_t c2 = (uint32_t) seed, c3 = (uint32_t) (seed >> 32);
+    for (int i = 0; i < 10; ++i) metal_philox4x32_round(c0, c1, c2, c3, (uint32_t) i, 0u);
+    return (float) (c0 >> 8) * (1.0f / 16777216.0f);
+}
+inline double metal_gumbel_exp(uint64_t seed, uint64_t counter, uint32_t token) {
+    uint64_t z = seed ^ (counter * 0x9E3779B97F4A7C15ull) ^ ((uint64_t) token * 0xD1B54A32D192ED03ull);
+    z += 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    const double u = ((double) (z >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    return -std::log(u);
+}
+inline float metal_apply_penalties(float logit, int count, const strata::kernels::SamplerParams& p) {
+    if (count <= 0) return logit;
+    if (logit <= 0.0f) logit *= p.penalty_repeat;
+    else               logit /= p.penalty_repeat;
+    logit -= (float) count * p.penalty_freq + p.penalty_present;
+    return logit;
+}
+void metal_sample_rows(const float* logits, int T, int n_vocab, const int* hist_host, int hist_len,
+                       const float* bias_host, const strata::kernels::SamplerParams& p, int64_t pos0, int32_t* out) {
+    const bool has_pen = hist_host != nullptr && hist_len > 0 && p.penalty_last_n > 0 &&
+                         (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f);
+    const bool sampled = !p.greedy && p.temperature > 0.0f;
+    if (!sampled && !has_pen && bias_host == nullptr) return;
+    thread_local std::vector<uint32_t> bits;
+    const size_t nwords = (size_t) ((n_vocab + 31) / 32);
+    if (has_pen && bits.size() < nwords) bits.assign(nwords, 0u);
+    const int k_cap = (p.top_k > 0 && p.top_k < 64) ? p.top_k : 64;
+    const int k = std::min(k_cap, n_vocab);
+    for (int t = 0; t < T; ++t) {
+        const float* l = logits + (size_t) t * (size_t) n_vocab;
+        const int* hrow = nullptr;
+        int hlen = 0;
+        if (has_pen) {
+            hlen = std::min(p.penalty_last_n, hist_len);
+            hrow = hist_host + (size_t) t * (size_t) hist_len + (hist_len - hlen);
+            for (int i = 0; i < hlen; ++i) {
+                const int id = hrow[i];
+                if (id >= 0 && id < n_vocab) bits[(size_t) (id >> 5)] |= (1u << (id & 31));
+            }
+        }
+        auto score = [&](int v) -> float {
+            float s = bias_host ? l[v] + bias_host[v] : l[v];
+            if (has_pen && (bits[(size_t) (v >> 5)] & (1u << (v & 31)))) {
+                int c = 0;
+                for (int i = 0; i < hlen; ++i) if (hrow[i] == v) ++c;
+                s = metal_apply_penalties(s, c, p);
+            }
+            return s;
+        };
+        if (!sampled) {
+            float bv = -INFINITY;
+            int bi = 0;
+            for (int v = 0; v < n_vocab; ++v) {
+                const float s = score(v);
+                if (s > bv) { bv = s; bi = v; }
+            }
+            out[t] = bi;
+        } else {
+            // Maintain top-k descending (lower id wins tie, matching CUDA sampler.cu)
+            int sel_id[64];
+            float sel_v[64];
+            int sz = 0;
+            float worst_v = -INFINITY;
+            int worst_id = n_vocab;
+            for (int v = 0; v < n_vocab; ++v) {
+                const float s = score(v);
+                if (sz < k || s > worst_v || (s == worst_v && v < worst_id)) {
+                    int pos = sz < k ? sz++ : k - 1;
+                    while (pos > 0 && (s > sel_v[pos - 1] || (s == sel_v[pos - 1] && v < sel_id[pos - 1]))) {
+                        sel_v[pos] = sel_v[pos - 1];
+                        sel_id[pos] = sel_id[pos - 1];
+                        --pos;
+                    }
+                    sel_v[pos] = s;
+                    sel_id[pos] = v;
+                    worst_v = sel_v[sz - 1];
+                    worst_id = sel_id[sz - 1];
+                }
+            }
+            int n_keep = sz;
+            const float mx = sel_v[0];
+            if (p.top_p < 1.0f && n_keep > 1) {
+                double sum = 0.0;
+                for (int i = 0; i < n_keep; ++i) sum += std::exp((double) sel_v[i] - (double) mx);
+                double cum = 0.0;
+                int cut = n_keep;
+                for (int i = 0; i < n_keep; ++i) {
+                    cum += std::exp((double) sel_v[i] - (double) mx) / sum;
+                    if (cum >= (double) p.top_p) { cut = i + 1; break; }
+                }
+                if (cut < p.min_keep) cut = std::min(p.min_keep, n_keep);
+                n_keep = cut;
+            }
+            if (p.min_p > 0.0f && n_keep > 1) {
+                const float thresh = sel_v[0] + std::log(p.min_p);
+                for (int i = 0; i < n_keep; ++i)
+                    if (sel_v[i] < thresh) { n_keep = std::max(1, i); break; }
+            }
+            const float inv_t = 1.0f / p.temperature;
+            const float smx = sel_v[0] * inv_t;
+            double probs[64], sum = 0.0;
+            for (int i = 0; i < n_keep; ++i) {
+                probs[i] = std::exp((double) (sel_v[i] * inv_t) - (double) smx);
+                sum += probs[i];
+            }
+            const uint64_t counter = (uint64_t) (pos0 + t);
+            int pick = sel_id[n_keep - 1];
+            if (p.gumbel) {
+                double best_ratio = -1.0;
+                for (int i = 0; i < n_keep; ++i) {
+                    const double ratio = (probs[i] / sum) / metal_gumbel_exp(p.seed, counter, (uint32_t) sel_id[i]);
+                    if (ratio > best_ratio) { best_ratio = ratio; pick = sel_id[i]; }
+                }
+            } else {
+                const double u = (double) metal_philox_uniform(p.seed, counter) * sum;
+                double acc = 0.0;
+                for (int i = 0; i < n_keep; ++i) {
+                    acc += probs[i];
+                    if (acc >= u) { pick = sel_id[i]; break; }
+                }
+            }
+            out[t] = pick;
+        }
+        if (has_pen) {
+            for (int i = 0; i < hlen; ++i) {
+                const int id = hrow[i];
+                if (id >= 0 && id < n_vocab) bits[(size_t) (id >> 5)] = 0u;
+            }
+        }
+    }
+}
+}  // namespace
 #endif
 
 namespace strata::core {
@@ -3358,7 +3512,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (measure) { err = "verify: proposal unsupported on Metal"; return false; }
     (void) pool;
     (void) user;
-    return strata::metal_engine::window_run(metal_, T, tokens, pos0, head_sampling_, out, err);
+    if (!strata::metal_engine::window_run(metal_, T, tokens, pos0, head_sampling_, out, err)) return false;
+    if (head_sampling_) {
+        const float* logits = strata::metal_engine::window_logits(metal_);
+        const int* hist_host = hist_d_ ? static_cast<const int*>(strata::gpu::host_view(hist_d_)) : nullptr;
+        const float* bias_host = sampling_.logit_bias ? static_cast<const float*>(strata::gpu::host_view(sampling_.logit_bias)) : nullptr;
+        if (logits != nullptr) {
+            metal_sample_rows(logits, T, (int) n_vocab_, hist_host, hist_len_, bias_host, sampling_, pos0, out);
+        }
+    }
+    return true;
 #endif
     using namespace strata::kernels;
     const OnDevice on_device(device_);
