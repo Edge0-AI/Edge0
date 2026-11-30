@@ -31,11 +31,11 @@ The runtime opens a fixed set of devices (`devices`); a model can only use devic
 
 | Flag | Native field | Default | Meaning |
 | --- | --- | --- | --- |
-| `--threads <n>` | `cpu_threads` | macOS/Linux up to 4 logical CPUs (at least one); Android logical CPUs minus two (at least one); Windows `max(1, P - 2)` | CPU threads for decode; requires a CPU device; at most the logical CPU count |
+| `--threads <n>` | `cpu_threads` | macOS/Linux up to 4 logical CPUs (at least one); Android logical CPUs minus two (at least one, capped at 4 on SM8975); Windows `max(1, P - 2)` | CPU threads for decode; requires a CPU device; at most the logical CPU count |
 | `--prefill-threads <n>` | `cpu_prefill_threads` | macOS/Linux up to 4 logical CPUs (at least one); Android all logical CPUs; Windows `min(logical, P + 2)` | CPU threads for prefill (processing the input), set independently of decode |
 | `--memory-budget <bytes>` | `memory_budget_bytes` | The total memory of the smallest opened device | The total budget every loaded model and session is admitted against; must be positive and not exceed the device memory |
 
-The Android thread defaults were tuned on one device and may not suit other CPU layouts. On Windows, `P` is `logical / 2`. That rule assumes two threads per core and was measured on one 6-core CPU; set the counts explicitly when the CPU has no simultaneous multithreading or has efficiency cores. `info` prints the defaults; summaries report the resolved values and whether they were given explicitly.
+On eight-core Android devices, decode defaults to 4 threads on SM8975 and 6 on other chips, including SM8750. On Windows, `P` is `logical / 2`. That rule assumes two threads per core and was measured on one 6-core CPU; set the counts explicitly when the CPU has no simultaneous multithreading or has efficiency cores. `info` prints the defaults; summaries report the resolved values and whether they were given explicitly.
 
 <a id="load"></a>
 ## Load
@@ -63,6 +63,7 @@ Each model declares its own options with their values and defaults; the engine v
 | `lora` | `on`, `off` | `on` | Load the LoRA weights. `off` requires `routing=actual` |
 | `experts` | `slots`, `resident` | `slots` | `slots` keeps a few experts per layer in memory and loads the others on demand; `resident` keeps every expert in memory, which does not fit the default budget and is meant for comparison |
 | `expert_slots` | top-k (4) up to the number of experts per layer | 4 | Expert slots kept per layer; more slots raise the hit rate and the memory use. Rejected with `experts=resident` |
+| `tail_segment` | 0 to the number of layers | Android 4, other platforms 0 | Layers per predicted decode tail segment; 0 keeps the tail in one segment. Rejected when explicitly supplied with `routing=actual` |
 | `prefill_read` | `auto`, `used`, `layer`, `ahead` | `auto` | How experts are read while processing the input: `used` reads only the experts the chunk uses, `layer` reads the whole layer, `ahead` also reads the next layer in the background (one extra staging area of about 0.5 GB), `auto` chooses `ahead` for chunks of at least `prefill_ahead_min_tokens` tokens and `used` otherwise. All values give identical results; `used` uses the least memory |
 | `prefill_ahead_min_tokens` | 1 up to the context capacity | 3000 | The chunk length at which `auto` switches to `ahead`; tokens reused from earlier turns are not counted |
 | `expert_read` | `cached`, `direct` | `cached` | Read experts through the page cache or directly. `direct` is macOS only and is rejected with `unsupported` elsewhere; it slows decode, so `cached` is the default |

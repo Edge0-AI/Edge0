@@ -378,7 +378,12 @@ Result<std::unique_ptr<ForwardResult>> forward_slots(const std::shared_ptr<model
         if(merged) plan_key="aux.predicted_plans";
         if(!request.route_trace.empty()) plan_key+=".trace";
         if(model->stages.mixed()) plan_key+="."+std::to_string(reinterpret_cast<std::uintptr_t>(execution_backend(model,request).get()));
-        const auto last_segment=merged?std::size_t(first+1):layers;
+        // Wait for each tail segment's experts separately so reads for the next token
+        // can start as soon as this segment has produced its predictions.
+        const std::size_t configured=merged?std::stoul(model->options.at("tail_segment")):0;
+        const std::size_t tail_size=configured?configured:layers;
+        const std::size_t tail_count=merged?(layers-std::size_t(first)-1+tail_size-1)/tail_size:0;
+        const auto last_segment=merged?std::size_t(first)+tail_count:layers;
         auto next=std::make_shared<std::vector<Prediction>>(layers);
         std::vector<std::vector<std::int32_t>> executed(layers), trace_actual(layers), trace_heads(layers);
         const auto old_position=prediction?prediction->position:-1;
@@ -459,16 +464,22 @@ Result<std::unique_ptr<ForwardResult>> forward_slots(const std::shared_ptr<model
         }
         for(std::size_t index=0;index<=last_segment;++index) {
             const auto& attention_layers=edge0_35b::attention_layers(model->assets.definition);
-            const bool merge_tail=merged && index==last_segment;
-            const bool has_attention=merge_tail || (index<layers && std::find(attention_layers.begin(),attention_layers.end(),index)!=attention_layers.end());
+            const bool merge_tail=merged && index>std::size_t(first);
+            const bool tail_first=merge_tail && index==std::size_t(first)+1, tail_last=merge_tail && index==last_segment;
+            const std::size_t tail_begin=merge_tail?std::size_t(first)+1+(index-std::size_t(first)-1)*tail_size:0;
+            const std::size_t tail_end=merge_tail?std::min<std::size_t>(layers,tail_begin+tail_size):0;
+            const bool has_attention=std::any_of(attention_layers.begin(),attention_layers.end(),[&](auto layer) {
+                return merge_tail ? layer>=tail_begin && layer<tail_end : layer==index;
+            });
+            const bool previous_ffn=index && (!merge_tail || tail_first);
             std::vector<weights::Prepared> tail_prepared(layers);
-            if(merge_tail) for(std::size_t layer=first+1;layer<layers;++layer) {
+            if(merge_tail) for(std::size_t layer=tail_begin;layer<tail_end;++layer) {
                 executed[layer]=prediction->predictions[layer].ids;
                 tail_prepared[layer]=prepare_layer(layer,executed[layer]);
             }
             const auto binding_started=timing.stamp();
             std::array<weights::View,3> expert_views{};
-            if(index && slots) for(std::size_t projection=0;projection<3;++projection) {
+            if(previous_ffn && slots) for(std::size_t projection=0;projection<3;++projection) {
                 const auto storage=use_pool?model->pools.at(index-1)->storage():bank(index-1);
                 expert_views[projection]=take(model->weights.acquire_views(storage,execution_backend(model,request),projection,prepared.bindings[projection]));
             }
@@ -482,7 +493,7 @@ Result<std::unique_ptr<ForwardResult>> forward_slots(const std::shared_ptr<model
                         check(segment->plan->bind_weights(view.tensor,view.use));
                     }
                 }
-                if(index && slots) for(auto& view:expert_views) check(segment->plan->bind_weights(view.tensor,view.use));
+                if(previous_ffn && slots) for(auto& view:expert_views) check(segment->plan->bind_weights(view.tensor,view.use));
             } else {
                 segment=std::make_shared<Segment>();
                 auto graph=take(exec::create_graph(budget,execution_backend(model,request),request.phase,merge_tail?1024*(layers-first):1024));
@@ -501,6 +512,8 @@ Result<std::unique_ptr<ForwardResult>> forward_slots(const std::shared_ptr<model
                 if(!index) {
                     auto* tokens=take(graph->input("tokens",{GGML_TYPE_I32,{n}}));
                     x=ggml_get_rows(c,b.weight("token_embd.weight"),tokens);
+                } else if(!previous_ffn) {
+                    x=take(graph->bind_states(group->transfer[(index-1)%2][0])); // Residual from the previous tail segment.
                 } else {
                     const auto prefix="blk."+std::to_string(index-1)+".";
                     static const char* names[]{"gate","up","down"};
@@ -517,7 +530,7 @@ Result<std::unique_ptr<ForwardResult>> forward_slots(const std::shared_ptr<model
                     x=b.observe(ggml_add(c,residual,b.ffn(input,int(index-1),ids,route_weights)),"l_out",int(index-1));
                 }
                 if(merge_tail) {
-                    for(std::size_t layer=index;layer<layers;++layer) {
+                    for(std::size_t layer=tail_begin;layer<tail_end;++layer) {
                         const auto prefix="blk."+std::to_string(layer)+".";
                         if(slots) for(std::size_t projection=0;projection<3;++projection) {
                             auto view=take(model->weights.acquire_views(model->pools[layer]->storage(),projection,tail_prepared[layer].bindings[projection]));
@@ -539,7 +552,9 @@ Result<std::unique_ptr<ForwardResult>> forward_slots(const std::shared_ptr<model
                         x=b.observe(ggml_add(c,x,b.ffn(input,int(layer),ids,scores)),"l_out",int(layer));
                     }
                 }
-                if(index<layers && !merge_tail) {
+                if(merge_tail && !tail_last) {
+                    check(graph->retain_output(x,group->transfer[index%2][0]));
+                } else if(index<layers && !merge_tail) {
                     const auto prefix="blk."+std::to_string(index)+".";
                     auto* normalized=b.observe(b.norm(x,prefix+"attn_norm.weight"),"attn_norm",int(index));
                     const auto& attention=edge0_35b::attention_layers(model->assets.definition);
@@ -571,7 +586,7 @@ Result<std::unique_ptr<ForwardResult>> forward_slots(const std::shared_ptr<model
                 group->segments.push_back(segment);
             }
             auto plan=segment->plan;
-            if(reused && merge_tail && slots) for(std::size_t layer=index;layer<layers;++layer)
+            if(reused && merge_tail && slots) for(std::size_t layer=tail_begin;layer<tail_end;++layer)
                 for(std::size_t projection=0;projection<3;++projection) {
                     auto view=take(model->weights.acquire_views(model->pools[layer]->storage(),projection,tail_prepared[layer].bindings[projection]));
                     check(plan->bind_weights(view.tensor,view.use));
@@ -588,7 +603,7 @@ Result<std::unique_ptr<ForwardResult>> forward_slots(const std::shared_ptr<model
                     check(plan->set_inputs("prerouter_previous_"+std::to_string(head.layer),previous.data(),previous.size()*sizeof(float)));
                 }
             }
-            if(merge_tail) for(std::size_t layer=index;layer<layers;++layer) {
+            if(merge_tail) for(std::size_t layer=tail_begin;layer<tail_end;++layer) {
                 auto ids=executed[layer];
                 if(slots) for(auto& id:ids) id=std::int32_t(tail_prepared[layer].mapping.at(id));
                 check(plan->set_inputs("experts_"+std::to_string(layer),ids.data(),ids.size()*sizeof(std::int32_t)));
@@ -603,7 +618,7 @@ Result<std::unique_ptr<ForwardResult>> forward_slots(const std::shared_ptr<model
                 if(decode) { auto row=request.step.e; check(plan->set_inputs("rows",&row,sizeof(row))); }
             }
             if(!index) check(plan->set_inputs("tokens",request.tokens.data(),request.tokens.size()*sizeof(std::int32_t)));
-            if(index) check(plan->set_inputs("experts",mapped.data(),mapped.size()*sizeof(std::int32_t)));
+            if(previous_ffn) check(plan->set_inputs("experts",mapped.data(),mapped.size()*sizeof(std::int32_t)));
             if(index==last_segment) check(plan->set_inputs("outputs",outputs.data(),outputs.size()*sizeof(std::int32_t)));
             if(ahead && index<layers) {
                 std::set<std::int32_t> all;
@@ -650,6 +665,12 @@ Result<std::unique_ptr<ForwardResult>> forward_slots(const std::shared_ptr<model
                 check(plan->read_output(route.second,ids.data(),0,ids.size()*sizeof(std::int32_t))); result->bytes_read+=ids.size()*sizeof(std::int32_t);
             }
             if(index==last_segment) { result->plan=plan; result->output=segment->output; result->greedy=segment->greedy; break; }
+            if(merge_tail) {
+                check(plan->end_observation());
+                if(!persistent) check(plan->release_plan());
+                for(std::size_t layer=tail_begin;layer<tail_end;++layer) if(!prediction->pending[layer]) check(start_prefetch(layer));
+                continue;
+            }
             const auto route_started=timing.stamp();
             mapped.resize(std::size_t(top*n)); check(plan->read_output(segment->route,mapped.data(),0,mapped.size()*sizeof(std::int32_t)));
             timing.add(timing.values.route_seconds,route_started);
@@ -708,9 +729,12 @@ Result<std::unique_ptr<ForwardResult>> forward_slots(const std::shared_ptr<model
             result->after_observation=[start_prefetch,prediction,model,first,layers,merged]() -> exec::Status {
                 if(prediction->position<0) return {};
                 const auto begin=merged?first+1:layers-1;
-                for(std::size_t layer=begin;layer<layers;++layer) if(auto error=start_prefetch(layer)) {
-                    for(std::size_t i=0;i<layers;++i) if(prediction->pending[i]) { model->pools[i]->abandon(prediction->pending[i]); prediction->pending[i].reset(); }
-                    return error;
+                for(std::size_t layer=begin;layer<layers;++layer) {
+                    if(prediction->pending[layer]) continue;
+                    if(auto error=start_prefetch(layer)) {
+                        for(std::size_t i=0;i<layers;++i) if(prediction->pending[i]) { model->pools[i]->abandon(prediction->pending[i]); prediction->pending[i].reset(); }
+                        return error;
+                    }
                 }
                 return {};
             };

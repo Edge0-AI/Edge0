@@ -49,8 +49,6 @@ int main() {
     CHECK(!choose_storage_home({nullptr}));
     CHECK(!wrap_host_buffer(nullptr, first.first.handle(), 1));
 
-    // Default CPU thread rules are pure functions of the logical-core count, so
-    // every platform's rule is checkable on any host (device-independent).
     using edge0::platform::default_cpu_threads;
     const auto generic = default_cpu_threads(12, false);
     CHECK(generic.decode == 4 && generic.prefill == 4);
@@ -61,6 +59,10 @@ int main() {
     }
     const auto android = default_cpu_threads(8, true);
     CHECK(android.decode == 6 && android.prefill == 8);
+    const auto sm8975 = default_cpu_threads(8, true, false, "SM8975");
+    CHECK(sm8975.decode == 4 && sm8975.prefill == 8);
+    const auto sm8750 = default_cpu_threads(8, true, false, "SM8750");
+    CHECK(sm8750.decode == 6 && sm8750.prefill == 8);
     // Windows rule: physical = logical / 2; decode = max(1, physical - 2),
     // prefill = min(logical, physical + 2). i5-12400 (logical 12, physical 6).
     const auto windows = default_cpu_threads(12, false, true);
