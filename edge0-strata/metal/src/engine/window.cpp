@@ -193,6 +193,13 @@ public:
     // PLE history, each QSA layer's indexer tail and tail-block key); the KV and pooled keys are positional
     bool checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& err);
     bool checkpoint_restore(const strata::core::ConversationCheckpoint& c, std::string& err);
+    size_t kv_snapshot_bytes(int64_t upto, bool include_draft) const;
+    bool kv_snapshot_save(std::vector<strata::core::ConversationKv>& kv, int64_t upto, bool include_draft,
+                          int64_t unchanged, size_t* reused_bytes, std::string& err);
+    bool kv_snapshot_validate(const std::vector<strata::core::ConversationKv>& kv, int64_t upto,
+                              bool include_draft, std::string& err) const;
+    bool kv_snapshot_restore(const std::vector<strata::core::ConversationKv>& kv, int64_t upto,
+                             bool include_draft, std::string& err);
     void reset();   // a new sequence (session_zero): the running state zeroed
     // ---- batch slots (--batch N): each slot is another sequence's running state (GDN recurrence and conv history, the PLE
     // history, each QSA layer's K/V, indexer tail and pooled keys).  The live members always hold ONE sequence's state (the
@@ -2226,10 +2233,124 @@ bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, s
         std::memcpy(ghist_[hp_][i].ptr, c.gdn.data() + i * (gs + hs) + gs, hs);
     }
     std::memcpy(pleHist_.ptr, c.ple.data(), c.ple.size());
+    if (ple_hist_.size() * sizeof(float) == c.ple.size())
+        std::memcpy(ple_hist_.data(), c.ple.data(), c.ple.size());
     for (size_t j = 0; j < tail_.size(); ++j) {
         std::memcpy(tail_[j].ptr, c.tails.data() + j * ts, ts);
         std::memcpy(dead_[j].ptr, c.dead.data() + j * dsz, dsz);
     }
+    return true;
+}
+
+namespace {
+constexpr int kMetalKvFormat = 0x4D544C31; // 'MTL1'
+inline size_t metal_kv_pooled_bytes(size_t cells) { return ((cells + 3) / 4 + 2) * 512; }
+inline void metal_buf_to_conv(strata::core::ConversationBuffer& dst, const mtl::Buffer& src,
+                              size_t n, size_t keep_prefix, size_t* reused_bytes) {
+    const size_t reuse = std::min(keep_prefix, std::min(dst.size(), n));
+    dst.resize_for_overwrite(n);
+    if (reused_bytes) *reused_bytes += reuse;
+    if (n > reuse) {
+        dst.visit(reuse, n - reuse, [&](uint8_t* p, size_t cnt, size_t at) {
+            std::memcpy(p, (const uint8_t*) src.ptr + at, cnt);
+            return true;
+        });
+    }
+}
+} // namespace
+
+size_t Window::kv_snapshot_bytes(int64_t upto, bool include_draft) const {
+    const size_t cells = (size_t) std::max<int64_t>(0, std::min<int64_t>(upto, max_cells_));
+    const size_t per_layer = cells * 512 * 2 + cells * 16 * 2 + metal_kv_pooled_bytes(cells);
+    const size_t n_layers = kq_.size() + (include_draft && mtp_on_ && !mkq_.empty() ? 1 : 0);
+    return n_layers * per_layer;
+}
+
+bool Window::kv_snapshot_save(std::vector<strata::core::ConversationKv>& kv, int64_t upto, bool include_draft,
+                              int64_t unchanged, size_t* reused_bytes, std::string& err) {
+    if (upto < 0 || upto > max_cells_) { err = "metal window: kv snapshot upto out of range"; return false; }
+    const bool with_draft = include_draft && mtp_on_ && !mkq_.empty();
+    const size_t n_main = kq_.size();
+    const size_t n_total = n_main + (with_draft ? 1 : 0);
+    if (kv.size() != n_total) kv.resize(n_total);
+    const size_t cells = (size_t) upto;
+    const size_t kb = cells * 512, sb = cells * 16, pb = metal_kv_pooled_bytes(cells);
+    const size_t keep_cells = unchanged > 0 ? (size_t) std::min<int64_t>(unchanged, upto) : 0;
+    auto save_layer = [&](strata::core::ConversationKv& out, const mtl::Buffer& k, const mtl::Buffer& v,
+                          const mtl::Buffer& ks, const mtl::Buffer& vs, const mtl::Buffer& pl,
+                          size_t layer_keep_cells) {
+        const bool can_reuse = layer_keep_cells > 0 && out.format == kMetalKvFormat && out.cells >= (int64_t) layer_keep_cells;
+        const size_t keep_k = can_reuse ? layer_keep_cells * 512 : 0;
+        const size_t keep_s = can_reuse ? layer_keep_cells * 16 : 0;
+        out.format = kMetalKvFormat;
+        out.cells = upto;
+        out.heads = 2;
+        out.head_dim = 256;
+        out.page_size = 1;
+        out.pooled_rows = (int64_t) ((cells + 3) / 4 + 2);
+        out.idx_dim = 128;
+        metal_buf_to_conv(out.k, k, std::min(kb, k.bytes), keep_k, reused_bytes);
+        metal_buf_to_conv(out.v, v, std::min(kb, v.bytes), keep_k, reused_bytes);
+        metal_buf_to_conv(out.k_scale, ks, std::min(sb, ks.bytes), keep_s, reused_bytes);
+        metal_buf_to_conv(out.v_scale, vs, std::min(sb, vs.bytes), keep_s, reused_bytes);
+        metal_buf_to_conv(out.pooled, pl, std::min(pb, pl.bytes), 0, nullptr);
+    };
+    for (size_t j = 0; j < n_main; ++j)
+        save_layer(kv[j], kq_[j], vq_[j], ksc_[j], vsc_[j], pooled_[j], keep_cells);
+    if (with_draft) {
+        const size_t draft_keep = keep_cells > 0 ? keep_cells - 1 : 0;
+        save_layer(kv[n_main], mkq_[0], mvq_[0], mksc_[0], mvsc_[0], mpooled_[0], draft_keep);
+    }
+    return true;
+}
+
+bool Window::kv_snapshot_validate(const std::vector<strata::core::ConversationKv>& kv, int64_t upto,
+                                  bool include_draft, std::string& err) const {
+    if (upto < 0 || upto > max_cells_) { err = "metal window: kv snapshot upto out of range"; return false; }
+    const bool with_draft = include_draft && mtp_on_ && !mkq_.empty();
+    const size_t n_total = kq_.size() + (with_draft ? 1 : 0);
+    if (kv.size() != n_total) { err = "metal window: kv snapshot layer count mismatch"; return false; }
+    const size_t cells = (size_t) upto;
+    const size_t kb = cells * 512, sb = cells * 16, pb = metal_kv_pooled_bytes(cells);
+    for (size_t j = 0; j < n_total; ++j) {
+        const auto& l = kv[j];
+        if (l.format != kMetalKvFormat || l.cells != upto ||
+            l.k.size() < kb || l.v.size() < kb ||
+            l.k_scale.size() < sb || l.v_scale.size() < sb || l.pooled.size() < pb) {
+            err = "metal window: kv snapshot payload invalid";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Window::kv_snapshot_restore(const std::vector<strata::core::ConversationKv>& kv, int64_t upto,
+                                 bool include_draft, std::string& err) {
+    if (upto < 0 || upto > max_cells_) { err = "metal window: kv restore upto out of range"; return false; }
+    const bool with_draft = include_draft && mtp_on_ && !mkq_.empty();
+    const size_t n_main = kq_.size();
+    const size_t n_total = n_main + (with_draft ? 1 : 0);
+    if (kv.size() != n_total) { err = "metal window: kv restore layer count mismatch"; return false; }
+    const size_t cells = (size_t) upto;
+    const size_t kb = cells * 512, sb = cells * 16, pb = metal_kv_pooled_bytes(cells);
+    auto restore_layer = [&](const strata::core::ConversationKv& in, const mtl::Buffer& k, const mtl::Buffer& v,
+                             const mtl::Buffer& ks, const mtl::Buffer& vs, const mtl::Buffer& pl) -> bool {
+        if (in.format != kMetalKvFormat || in.k.size() < kb || in.v.size() < kb ||
+            in.k_scale.size() < sb || in.v_scale.size() < sb) {
+            err = "metal window: kv restore buffer too small";
+            return false;
+        }
+        const size_t pcopy = std::min({pb, in.pooled.size(), pl.bytes});
+        return in.k.read(k.ptr, 0, std::min(kb, k.bytes)) &&
+               in.v.read(v.ptr, 0, std::min(kb, v.bytes)) &&
+               in.k_scale.read(ks.ptr, 0, std::min(sb, ks.bytes)) &&
+               in.v_scale.read(vs.ptr, 0, std::min(sb, vs.bytes)) &&
+               in.pooled.read(pl.ptr, 0, pcopy);
+    };
+    for (size_t j = 0; j < n_main; ++j)
+        if (!restore_layer(kv[j], kq_[j], vq_[j], ksc_[j], vsc_[j], pooled_[j])) return false;
+    if (with_draft)
+        if (!restore_layer(kv[n_main], mkq_[0], mvq_[0], mksc_[0], mvsc_[0], mpooled_[0])) return false;
     return true;
 }
 
@@ -3315,6 +3436,34 @@ bool window_checkpoint_restore(const strata::core::ConversationCheckpoint& c, co
     if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
     g_the_window->activate(g_the_window->set_of(ss));
     const bool ok = g_the_window->checkpoint_restore(c, err);
+    g_the_window->activate(0);
+    return ok;
+}
+bool window_kv_bytes(const strata::core::SessionState* ss, int64_t upto, bool include_draft, size_t& bytes, std::string& err) {
+    (void) ss;
+    if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
+    bytes = g_the_window->kv_snapshot_bytes(upto, include_draft);
+    return true;
+}
+bool window_kv_save(std::vector<strata::core::ConversationKv>& kv, const strata::core::SessionState* ss, int64_t upto,
+                    bool include_draft, int64_t unchanged, size_t* reused_bytes, std::string& err) {
+    if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
+    g_the_window->activate(g_the_window->set_of(ss));
+    const bool ok = g_the_window->kv_snapshot_save(kv, upto, include_draft, unchanged, reused_bytes, err);
+    g_the_window->activate(0);
+    return ok;
+}
+bool window_kv_validate(const std::vector<strata::core::ConversationKv>& kv, const strata::core::SessionState* ss,
+                        int64_t upto, bool include_draft, std::string& err) {
+    (void) ss;
+    if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
+    return g_the_window->kv_snapshot_validate(kv, upto, include_draft, err);
+}
+bool window_kv_restore(const std::vector<strata::core::ConversationKv>& kv, const strata::core::SessionState* ss,
+                       int64_t upto, bool include_draft, std::string& err) {
+    if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
+    g_the_window->activate(g_the_window->set_of(ss));
+    const bool ok = g_the_window->kv_snapshot_restore(kv, upto, include_draft, err);
     g_the_window->activate(0);
     return ok;
 }

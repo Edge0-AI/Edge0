@@ -17,6 +17,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/vm_statistics.h>
+#include <sys/sysctl.h>
 #endif
 
 namespace strata::core {
@@ -286,6 +290,23 @@ std::optional<HostMemoryReading> sample_host_memory() {
     return combine(std::min<uint64_t>(status.ullAvailPhys, status.ullAvailPageFile), status.ullTotalPhys, CgroupScan{}, memory_limit_bytes());
 #elif defined(__linux__)
     return sample_host_memory(MemoryProbePaths{}, memory_limit_bytes());
+#elif defined(__APPLE__)
+    uint64_t total = 0;
+    size_t total_len = sizeof(total);
+    if (sysctlbyname("hw.memsize", &total, &total_len, nullptr, 0) != 0 || total == 0) return {};
+    vm_size_t page_size = 0;
+    const mach_port_t host = mach_host_self();
+    if (host_page_size(host, &page_size) != KERN_SUCCESS || page_size == 0) return {};
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) != KERN_SUCCESS)
+        return {};
+    const uint64_t avail_pages =
+        static_cast<uint64_t>(vm.free_count) +
+        static_cast<uint64_t>(vm.inactive_count) +
+        static_cast<uint64_t>(vm.speculative_count);
+    const uint64_t avail = std::min<uint64_t>(avail_pages * static_cast<uint64_t>(page_size), total);
+    return combine(avail, total, CgroupScan{}, memory_limit_bytes());
 #else
     return {};
 #endif
