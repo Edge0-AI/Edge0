@@ -57,6 +57,11 @@ int main() {
     check(cudaMemcpy(head.base(), pattern.data(), (size_t) bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
               cudaDeviceSynchronize() == cudaSuccess,
           "the head is uploaded and the copy lands");
+    // A mapped buffer cannot change size: VmmRange::reserve hands the addresses back first, which would move base()
+    // under a captured graph, so ensure refuses while the buffer is mapped.
+    check(head.ensure(bytes) && head.base() == first, "the same size is re-asserted in place");
+    check(!head.ensure(2 * bytes) && head.base() == first && head.mapped(),
+          "a mapped buffer refuses to grow: the captured addresses stay");
     head.unmap();
     check(!head.mapped() && head.base() == first, "unload frees the physical memory and keeps the addresses");
     const bool lent_back = wait_free_at_least(mapped + bytes);
@@ -78,6 +83,15 @@ int main() {
     head.unmap();
     check(!head.mapped() && head.base() == first, "a second lend keeps the addresses too");
     check(wait_free_at_least(mapped), "the second lend returns the VRAM again");
+    // A smaller size keeps the reservation and lowers what map() maps (the lend then gives back what the caller asked
+    // for); growing back inside the reservation maps the rest at the same addresses.
+    check(head.ensure(bytes / 2) && head.bytes() == bytes / 2 && head.base() == first,
+          "a smaller size keeps the addresses and reports it");
+    check(head.map() && head.mapped(), "only the chunks it asks for are mapped");
+    head.unmap();
+    check(head.ensure(bytes) && head.base() == first, "a grow inside the reservation keeps the addresses");
+    check(head.map() && head.mapped() && head.base() == first, "and maps the rest on them");
+    head.unmap();
     head.release();
     check(!head.reserved() && head.base() == nullptr, "release gives the addresses back");
     check(cudaGetLastError() == cudaSuccess, "no CUDA error was left behind");

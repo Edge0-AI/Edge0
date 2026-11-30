@@ -6,6 +6,7 @@
 // the driver library.  HIP has the same calls (ROCm 6+, see vmm.cpp); Metal has none.
 
 #include <cstdint>
+#include <cstdio>
 #include <vector>
 
 namespace strata::core {
@@ -13,11 +14,12 @@ namespace strata::core {
 /// A physical chunk: the driver's allocation handle (CUmemGenericAllocationHandle); 0 = none.
 using VmmChunk = unsigned long long;
 
-/// The current device supports it and the entry points resolved.
+/// The current device supports it and the entry points resolved.  A query: it does not pick the device the ranges
+/// live on (argument parsing asks before the engine has chosen its card).
 bool vmm_available();
-/// The chunk size (0 when not available).
+/// The chunk size on the current device (0 when not available); once a range is bound, its device's.
 uint64_t vmm_granularity();
-/// A new physical chunk on the current device (0: out of memory), and its release.
+/// A new physical chunk on the device the ranges live on (0: out of memory), and its release.
 VmmChunk vmm_chunk_new();
 void vmm_chunk_free(VmmChunk h);
 
@@ -28,7 +30,8 @@ public:
     VmmRange(const VmmRange&) = delete;
     VmmRange& operator=(const VmmRange&) = delete;
 
-    /// Reserves `bytes` (rounded up to whole chunks) of addresses, nothing mapped.
+    /// Reserves `bytes` (rounded up to whole chunks) of addresses, nothing mapped.  The device current at the first
+    /// such call is the one every range then lives on: a later call on another refuses rather than map there.
     bool reserve(uint64_t bytes);
     /// Unmaps and frees every chunk, then the addresses.
     void release();
@@ -61,6 +64,10 @@ private:
 /// another address (any allocation in between, such as an elastic K/V growth, can take the freed block), and the
 /// engine then refuses to run those graphs.  `ensure` returns false when the device has no virtual memory, or when its
 /// reservation cannot be made: the caller then falls back to cudaMalloc, which keeps no address.
+///
+/// The address survives a lend; it does not survive a reserve: `ensure` with a size the reservation cannot hold grows
+/// the range, and that frees the addresses first.  It therefore refuses while the buffer is mapped (the addresses are
+/// then live: a captured graph, a stored pointer) and, once unmapped, the next `map` returns the new `base()`.
 class VmmBuffer {
 public:
     VmmBuffer() = default;
@@ -69,37 +76,57 @@ public:
     VmmBuffer& operator=(const VmmBuffer&) = delete;
 
     /// Reserves whole chunks of addresses for `bytes`: on the first call, and again only when `bytes` no longer fits.
-    /// The addresses already reserved are released first when a larger range is needed.
+    /// The size cannot change while the buffer is mapped; a smaller `bytes` keeps the reservation and lowers what
+    /// `map` maps and what `bytes()` reports.  False: no virtual memory, or the addresses could not be reserved.
     bool ensure(uint64_t bytes) {
         const uint64_t gran = vmm_granularity();
         if (gran == 0 || bytes == 0) return false;
         const uint64_t chunks = (bytes + gran - 1) / gran;
-        if ((uint64_t) range_.chunks() >= chunks) return true;
-        return range_.reserve(bytes);
+        if (mapped() && chunks != (uint64_t) chunks_) {
+            // VmmRange::reserve starts by giving the addresses back, which would move base() under a captured graph:
+            // the caller releases the buffer instead of resizing a live one.
+            std::fprintf(stderr, "strata: VmmBuffer: refusing to resize a mapped buffer: its addresses are in use\n");
+            return false;
+        }
+        if ((uint64_t) range_.chunks() < chunks && !range_.reserve(bytes)) return false;
+        chunks_ = (int64_t) chunks;
+        gran_ = gran;
+        return true;
     }
-    /// Maps every chunk to new physical memory; false when it is not available (nothing stays mapped).
+    /// Maps the chunks `ensure` last asked for to new physical memory (the last chunk holds the remainder of `bytes`);
+    /// false when it is not available (nothing stays mapped).
     bool map() {
-        if (range_.chunks() == 0) return false;
-        if (!range_.map_range(0, range_.chunks(), [] { return VmmChunk(0); })) {
+        if (chunks_ <= 0 || chunks_ > range_.chunks()) return false;
+        if (!range_.map_range(0, chunks_, [] { return VmmChunk(0); })) {
             unmap();
             return false;
         }
         return true;
     }
-    /// Frees the physical memory and keeps the addresses; a no-op on an unmapped buffer.
+    /// Frees the physical memory and keeps the addresses; a no-op on an unmapped buffer.  A chunk the driver refuses
+    /// to unmap stays mapped, and says so: the lend then gave back less VRAM than it should.
     void unmap() {
         for (int64_t i = 0; i < range_.chunks(); ++i) vmm_chunk_free(range_.unmap(i));
+        if (const int64_t left = range_.mapped_count(); left != 0)
+            std::fprintf(stderr, "strata: VmmBuffer: %lld chunk(s) stayed mapped: the lend gave back less VRAM\n",
+                         (long long) left);
     }
     /// Frees the physical memory and the addresses.
-    void release() { range_.release(); }
+    void release() {
+        range_.release();
+        chunks_ = 0;
+        gran_ = 0;
+    }
     uint8_t* base() const { return range_.base(); }
-    bool reserved() const { return range_.chunks() > 0; }
-    bool mapped() const { return range_.chunks() > 0 && range_.mapped_count() == range_.chunks(); }
-    /// The reserved size in bytes (whole chunks; 0 when nothing is reserved).
-    uint64_t bytes() const { return (uint64_t) range_.chunks() * vmm_granularity(); }
+    bool reserved() const { return chunks_ > 0; }
+    bool mapped() const { return chunks_ > 0 && range_.mapped_count() == chunks_; }
+    /// The bytes the last `ensure` asked for, in whole chunks (0 when nothing is reserved).
+    uint64_t bytes() const { return (uint64_t) chunks_ * gran_; }
 
 private:
     VmmRange range_;
+    int64_t chunks_ = 0;    ///< the chunks `map` maps and `bytes()` reports (a former, larger reservation stays)
+    uint64_t gran_ = 0;     ///< the chunk size those chunks were counted in
 };
 
 template <class Take> bool VmmRange::map_range(int64_t lo, int64_t hi, Take take) {

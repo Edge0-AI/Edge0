@@ -35,6 +35,9 @@ public:
     size_t row_bytes() const { return n_out_ > 0 ? (size_t) (bytes_ / (uint64_t) n_out_) : 0; }
 
 private:
+    /// weights_ is the fixed range's base (false: a cudaMalloc block that a reload may move).
+    bool fixed_backed() const { return weights_ != nullptr && weights_ == fixed_.base(); }
+
     void* weights_ = nullptr;
     void* scratch_ = nullptr;
     uint64_t bytes_ = 0;
@@ -44,7 +47,6 @@ private:
     /// The weights' fixed addresses where the device has virtual memory: `unload` frees the physical memory and keeps
     /// the addresses, so `load` returns the head to them (--prefill-head-alias captures the verify graphs with them).
     VmmBuffer fixed_;
-    bool fixed_backed_ = false;   ///< weights_ is fixed_.base() (false: a cudaMalloc block that a reload may move)
 };
 
 /// Plan v0.3 P6: `token_embd.weight` in its GGUF form (the IQ model files), in mapped pinned host memory: a row

@@ -22,13 +22,15 @@ void NativeHead::unload() {
     if (weights_) strata::kernels::native_q6_k_unpack(weights_);
     if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
     if (scratch_) cudaFree(scratch_);
-    // The fixed addresses stay reserved: the verify windows' captured graphs hold them, so the next load must return
-    // the head to the same place.  Only the physical memory goes back (that is what --prefill-head-alias lends).
-    if (fixed_backed_) fixed_.unmap();
+    // The caller has drained the streams that read the head: cudaFree used to wait for the block's own uses, and
+    // unmapping and releasing the physical memory does not (vmm_test says why a chunk cannot go under a running
+    // kernel).  The fixed addresses stay reserved: the verify windows' captured graphs hold them, so the next load
+    // must return the head to the same place.  Only the physical memory goes back (that is what --prefill-head-alias
+    // lends).
+    if (fixed_backed()) fixed_.unmap();
     else if (weights_) cudaFree(weights_);
     scratch_ = nullptr;
     weights_ = nullptr;
-    fixed_backed_ = false;
 }
 
 bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err) {
@@ -78,6 +80,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         } else {
             status = cudaMalloc(&weights, bytes);
         }
+        // scratch is run()'s activation buffer, not part of the weights: the verify window's head kernel reads
+        // weights() only, so no captured graph holds it and a reload may move it (cudaMalloc is fine here).
         if (status == cudaSuccess)
             status = cudaMalloc(&scratch, strata::kernels::native_q8_1_bytes((int) n_in, 1));
         strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
@@ -91,7 +95,6 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             return false;
         }
         weights_ = weights;
-        fixed_backed_ = addresses_fixed;
         { int d = -1; if (cudaGetDevice(&d) == cudaSuccess) device_ = d; }
         scratch_ = scratch;
         bytes_ = bytes;

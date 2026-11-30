@@ -760,6 +760,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(native_head_alias_test PRIVATE strata_engine)
     add_test(NAME native_head_alias_test COMMAND native_head_alias_test)
     set_tests_properties(native_head_alias_test PROPERTIES TIMEOUT 60)
+    # the same reload through NativeHead itself (load, unload, load), on a synthetic GGUF
+    add_executable(native_head_reload_test tests/core/native_head_reload_test.cpp)
+    target_link_libraries(native_head_reload_test PRIVATE strata_engine)
+    add_test(NAME native_head_reload_test COMMAND native_head_reload_test)
+    set_tests_properties(native_head_reload_test PROPERTIES TIMEOUT 60)
     # The resident RAM mode with a layer split: the copy keeps each stage's lend region, and the experts the
     # prompt path borrows are served from RAM (the file source reads none of them).  The device calls are
     # wrapped - conversation_transfer_test's pattern - and `pin = false` keeps the copy pageable, so this
