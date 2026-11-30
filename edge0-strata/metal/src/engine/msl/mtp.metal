@@ -66,3 +66,12 @@ kernel void mtp_combine(device const float* h [[buffer(0)]], device const float*
     const uint t = gid / per, c = (gid % per) / a.n, d = gid % a.n;
     R[gid] = h[c * a.h_stride + t * a.n + d] + e[t * a.n + d];
 }
+
+// Batched prefill variant: h is already [t][c][d] (output of one (n_tok * hc) x n GEMM).
+kernel void mtp_combine_tcd(device const float* h [[buffer(0)]], device const float* e [[buffer(1)]], device float* R [[buffer(2)]],
+                            constant CombArgs& a [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
+    const uint per = a.hc * a.n;
+    if (gid >= a.n_tok * per) return;
+    const uint t = gid / per, d = gid % a.n;
+    R[gid] = h[gid] + e[t * a.n + d];
+}

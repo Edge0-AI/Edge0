@@ -150,12 +150,14 @@ struct PromptBufs {
     int C = 0, maxrows = 0;
     uint32_t expert_tm = 16;
     double gpu_ms = 0, host_ms = 0, mtp_ms = 0;
+    mtl::Context::RunTiming command_timing;
+    double ple_read_ms = 0, dispatch_plan_ms = 0;
     int gu3[4] = {}, dn3[4] = {};
     mtl::Buffer R, bo, inj[2], xn, xnh, V, loh, mixed, mixh, qkv, z, al, be, yg, ygh, gqn, gkn, gvc, ggb, gkq, go, qfull,
         kcur, vcur, iqr, ikr, qcur, qcurh, qidx, scores, qids, part, XQ, xqh, logits, ids, wts, bcnt, boff, eoff, tiles, meta,
         stok, sw, pos, XS, HS, YE, yr, gsh, ush, hh, ys, sgv, WD, WU, Wqkv, Wz, Wal, Wbe, Wout, Wq, Wk, Wv, Wiq, Wik, Wr,
         Wsg, Wshg, Wshu, Wshd, yf, Wcat, pemb, pembh, pkey, pval, keyn, qn, gated, normW, Wpk, Wpv, mixr;
-    mtl::Buffer lat_w, lat_proj, lat_pooled, lat_gu16;
+    mtl::Buffer lat_w, lat_proj, lat_pooled, lat_gu16, lat_gmask, lat_gtok, lat_gpos, lat_gcnt, lat_gind, lat_xc;
     // every buffer of the chunk, for pc_idle
     template <class F> void each(F f) {
         for (mtl::Buffer* x : {&R, &bo, &inj[0], &inj[1], &xn, &xnh, &V, &loh, &mixed, &mixh, &qkv, &z, &al, &be,
@@ -164,7 +166,8 @@ struct PromptBufs {
                                &eoff, &tiles, &meta, &stok, &sw, &pos, &XS, &HS, &YE, &yr, &gsh, &ush, &hh, &ys,
                                &sgv, &WD, &WU, &Wqkv, &Wz, &Wal, &Wbe, &Wout, &Wq, &Wk, &Wv, &Wiq, &Wik, &Wr, &Wsg,
                                &Wshg, &Wshu, &Wshd, &yf, &Wcat, &pemb, &pembh, &pkey, &pval, &keyn, &qn, &gated,
-                               &normW, &Wpk, &Wpv, &mixr, &lat_w, &lat_proj, &lat_pooled, &lat_gu16})
+                               &normW, &Wpk, &Wpv, &mixr, &lat_w, &lat_proj, &lat_pooled, &lat_gu16,
+                               &lat_gmask, &lat_gtok, &lat_gpos, &lat_gcnt, &lat_gind, &lat_xc})
             if (x->handle) f(*x);
     }
 };
@@ -221,6 +224,7 @@ public:
     // ---- the MTP draft layer (mtp.hpp's math on mac-kern's kernels; the MTP GGUF from tools/mtp_pack.py)
     bool mtp_load(const std::string& gguf, int max_t, std::string& err);
     bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
+    bool mtp_prefill_batched(const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t src_skip, std::string& err);
     bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs,
                    float min_p, int* n_drafts, std::string& err);
     bool mtp_loaded() const { return mtp_on_; }
@@ -516,6 +520,7 @@ private:
     size_t mpemb_rows_ = 0;
     const mtl::Buffer* membp_ = nullptr;   // mtp_encode's embedding rows (nullptr: memb_)
     const mtl::Buffer* mpsrc_ = nullptr;   // the drafter's prompt rows (nullptr: R_)
+    int64_t mtp_prompt_end_ = 0;           // end cell of current prompt (for tail-only MTP prefill)
     bool coop_k4();
     // the vision path: the embedding row of an absolute position (an image row, or null), the M-RoPE table rows a
     // window reads copied into mrope_ (qsa_prep's buffer 20, function constant 24)
@@ -2788,6 +2793,26 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
 // the prompt's K/V: cell cell0 + i pairs the main window's final residual row i with the token at cell0 + i + 1
 bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
     if (!mtp_on_) { err = "metal mtp: not loaded"; return false; }
+    static const bool batched_on = [] {
+        const char* e = std::getenv("STRATA_METAL_MTP_BATCHED");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    static const bool tail_only = [] {
+        const char* e = std::getenv("STRATA_METAL_MTP_TAIL_ONLY");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    int64_t src_skip = 0;
+    if (tail_only && mtp_prompt_end_ > 2056) {
+        const int64_t keep_from = mtp_prompt_end_ - 2056;
+        if (cell0 + n <= keep_from) return true;
+        if (cell0 < keep_from) {
+            src_skip = keep_from - cell0;
+            next_tokens += src_skip;
+            cell0 += src_skip;
+            n -= src_skip;
+        }
+    }
+    if (batched_on && pb_.C > 0 && n >= 32 && mtp_prefill_batched(next_tokens, n, cell0, src_skip, err)) return true;
     mrope_sync(cell0, n);
     // every group of MAXT rows in one command buffer: the embedding rows of all of them in mpemb_ (row c + i)
     if ((int64_t) mpemb_rows_ < n) {
@@ -2800,7 +2825,7 @@ bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, s
     nb_ = false;
     for (int64_t c = 0; c < n; c += MAXT) {
         const int k = (int) std::min<int64_t>(MAXT, n - c);
-        mtp_encode(ds, mpsrc_ ? *mpsrc_ : mtp_src_ ? *mtp_src_ : R_, (size_t) c * HC * N * 4, k, next_tokens + c,
+        mtp_encode(ds, mpsrc_ ? *mpsrc_ : mtp_src_ ? *mtp_src_ : R_, (size_t) (src_skip + c) * HC * N * 4, k, next_tokens + c,
                    cell0 + c, false, (int) c, 0);
     }
     membp_ = nullptr;
