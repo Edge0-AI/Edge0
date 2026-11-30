@@ -250,9 +250,9 @@ int run_width(mtl::Context& cx, int W, bool nv, bool window_only, bool misplace)
                         g.args.push_back(mtl::Arg::B(k ? ar.chunk[0] : whole));
                         if (k) arena_args(g.args);
                     }
-                    g.grid[0] = NFF / 64;
+                    g.grid[0] = NFF / 128;
                     g.grid[1] = ntiles;
-                    g.tg[0] = 64;
+                    g.tg[0] = 128;
                     ds.push_back(g);
                 } else {
                     mtl::Dispatch g;

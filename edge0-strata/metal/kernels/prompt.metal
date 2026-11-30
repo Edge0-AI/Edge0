@@ -122,13 +122,27 @@ kernel void gr_norm_h(device float* R [[buffer(0)]], device const float* bo [[bu
     device float* r = R + (t * a.hc + c) * n;
     const float g = a.apply ? 2.0f / (1.0f + exp(-inj[t * a.hc + c] / float(a.hc))) : 0.0f;
     float ss = 0.0f;
-    for (uint d = tid; d < n; d += 256) {
-        float v = r[d];
-        if (a.apply) {
-            v = fma(bo[t * n + d], g, v);
-            r[d] = v;
+    float vals[10];
+    if (n == 2560) {
+        for (uint i = 0; i < 10; ++i) {
+            const uint d = i * 256 + tid;
+            float v = r[d];
+            if (a.apply) {
+                v = fma(bo[t * n + d], g, v);
+                r[d] = v;
+            }
+            vals[i] = v;
+            ss = fma(v, v, ss);
         }
-        ss = fma(v, v, ss);
+    } else {
+        for (uint d = tid; d < n; d += 256) {
+            float v = r[d];
+            if (a.apply) {
+                v = fma(bo[t * n + d], g, v);
+                r[d] = v;
+            }
+            ss = fma(v, v, ss);
+        }
     }
     ss = simd_sum(ss);
     if (lane == 0) part[sg] = ss;
@@ -138,13 +152,20 @@ kernel void gr_norm_h(device float* R [[buffer(0)]], device const float* bo [[bu
     const float rs = rsqrt(tot / float(n) + a.eps);
     device half* o = xnh + (t * a.hc + c) * n;
     device const float* w = w_norm + c * n;
-    for (uint d = tid; d < n; d += 256) o[d] = half(r[d] * w[d] * rs);
+    if (n == 2560) {
+        for (uint i = 0; i < 10; ++i) {
+            const uint d = i * 256 + tid;
+            o[d] = half(vals[i] * w[d] * rs);
+        }
+    } else {
+        for (uint d = tid; d < n; d += 256) o[d] = half(r[d] * w[d] * rs);
+    }
 }
 
 // gemm_hc_up: G = lo . w_up^T with w_up's rows interleaved by dq_f16 (perm = hc: row d * hc + c), so a TN-column
 // tile holds TN / hc outputs d with all their streams; the epilogue mixed[t][d] = mean_c xn[t][c][d] *
 // sigmoid(G[t][d * hc + c]) -> fp32 and fp16.  G is never written.  grid (hc * n / TN, ceil(T / TM)), 32 * SG threads.
-template <int TM, int TN, int SG>
+template <int TM, int TN, int SG, bool WRITE_F32 = true>
 kernel void gemm_hc_up(device half* A [[buffer(0)]], device half* B [[buffer(1)]], device const half* xnh [[buffer(2)]],
                        device float* mixed [[buffer(3)]], device half* mixh [[buffer(4)]], constant GemmArgs& g [[buffer(5)]],
                        constant EpiArgs& e [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],
@@ -168,10 +189,11 @@ kernel void gemm_hc_up(device half* A [[buffer(0)]], device half* B [[buffer(1)]
         for (int c = 0; c < hc; ++c)
             s = fma(float(xnh[ulong(t) * hc * n + c * n + d0 + dd]), 1.0f / (1.0f + exp(-ot[m * TN + dd * hc + c])), s);
         s = s / float(hc);
-        mixed[ulong(t) * n + d0 + dd] = s;
+        if (WRITE_F32) mixed[ulong(t) * n + d0 + dd] = s;
         mixh[ulong(t) * n + d0 + dd] = half(s);
     }
 }
-template [[host_name("gemm_hc_up_64_64_4")]] kernel decltype(gemm_hc_up<64, 64, 4>) gemm_hc_up<64, 64, 4>;
-template [[host_name("gemm_hc_up_64_32_4")]] kernel decltype(gemm_hc_up<64, 32, 4>) gemm_hc_up<64, 32, 4>;
-template [[host_name("gemm_hc_up_32_64_4")]] kernel decltype(gemm_hc_up<32, 64, 4>) gemm_hc_up<32, 64, 4>;
+template [[host_name("gemm_hc_up_64_64_4")]] kernel decltype(gemm_hc_up<64, 64, 4, true>) gemm_hc_up<64, 64, 4, true>;
+template [[host_name("gemm_hc_up_h_64_64_4")]] kernel decltype(gemm_hc_up<64, 64, 4, false>) gemm_hc_up<64, 64, 4, false>;
+template [[host_name("gemm_hc_up_64_32_4")]] kernel decltype(gemm_hc_up<64, 32, 4, true>) gemm_hc_up<64, 32, 4, true>;
+template [[host_name("gemm_hc_up_32_64_4")]] kernel decltype(gemm_hc_up<32, 64, 4, true>) gemm_hc_up<32, 64, 4, true>;
