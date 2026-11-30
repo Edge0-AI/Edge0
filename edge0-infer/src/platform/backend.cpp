@@ -2,6 +2,9 @@
 #include <algorithm>
 #include <cctype>
 #include <thread>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 namespace edge0::platform {
 namespace {
@@ -34,11 +37,12 @@ std::vector<Device> devices() {
     return result;
 }
 
-CpuThreads default_cpu_threads(unsigned logical_cpus, bool android, bool windows) {
+CpuThreads default_cpu_threads(unsigned logical_cpus, bool android, bool windows, std::string_view soc_model) {
     if (android) {
-        // Tuned on PKR110; asymmetric devices may need explicit thread counts.
+        // Eight-core SM8750 (PKR110) uses six decode threads; SM8975 uses four.
         const int count = static_cast<int>(std::max(1u, std::min(logical_cpus, 512u)));
-        return {std::max(1, count - 2), count};
+        const int decode = std::max(1, count - 2);
+        return {soc_model == "SM8975" ? std::min(4, decode) : decode, count};
     }
     if (windows) {
         // Desktop x86 Windows hyperthreads (logical cores are about twice the
@@ -60,7 +64,9 @@ CpuThreads default_cpu_threads(unsigned logical_cpus, bool android, bool windows
 }
 CpuThreads default_cpu_threads() {
 #if defined(__ANDROID__)
-    return default_cpu_threads(std::thread::hardware_concurrency(), true);
+    char soc_model[PROP_VALUE_MAX]{};
+    __system_property_get("ro.soc.model", soc_model);
+    return default_cpu_threads(std::thread::hardware_concurrency(), true, false, soc_model);
 #elif defined(_WIN32)
     return default_cpu_threads(std::thread::hardware_concurrency(), false, true);
 #else

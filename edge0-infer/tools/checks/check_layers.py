@@ -75,7 +75,7 @@ def check(root):
                                         "ios": {"Foundation/Foundation.h"}}
                     if inc in platform_headers.get(parts[1], set()):
                         continue
-                if path.startswith("src/platform/") and inc in {"unistd.h", "fcntl.h", "sys/stat.h", "sys/types.h", "sys/uio.h", "sys/resource.h", "mach/mach.h", "sys/sysctl.h", "mach/mach_host.h", "objc/message.h", "objc/runtime.h", "os/proc.h", "dlfcn.h", "windows.h", "psapi.h"}:
+                if path.startswith("src/platform/") and inc in {"unistd.h", "fcntl.h", "sys/stat.h", "sys/system_properties.h", "sys/types.h", "sys/uio.h", "sys/resource.h", "mach/mach.h", "sys/sysctl.h", "mach/mach_host.h", "objc/message.h", "objc/runtime.h", "os/proc.h", "dlfcn.h", "windows.h", "psapi.h"}:
                     continue
                 if path.startswith("tools/cli/ios/") and inc in {"UIKit/UIKit.h", "Foundation/Foundation.h", "os/proc.h", "pthread.h", "unistd.h"}:
                     continue

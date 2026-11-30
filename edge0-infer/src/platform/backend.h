@@ -4,13 +4,15 @@
 #include <cstddef>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace edge0::platform {
 enum class CpuUse { single_token, multi_token };
 struct CpuThreads { int decode = 4, prefill = 4; };
-CpuThreads default_cpu_threads(unsigned logical_cpus, bool android, bool windows = false);
+CpuThreads default_cpu_threads(unsigned logical_cpus, bool android, bool windows = false,
+                               std::string_view soc_model = {});
 CpuThreads default_cpu_threads();
 
 struct Device {
