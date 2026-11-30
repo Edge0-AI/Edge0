@@ -32,23 +32,48 @@ kernel void gr_norm(device float* R [[buffer(0)]], device const float* bo [[buff
     device float* r = R + (t * a.hc + c) * n;
     const float g = a.apply ? 2.0f / (1.0f + exp(-inj[t * a.hc + c] / float(a.hc))) : 0.0f;
     float ss = 0.0f;
-    for (uint d = tid; d < n; d += 256) {
-        float v = r[d];
-        if (a.apply) {
-            v = fma(bo[t * n + d], g, v);
-            r[d] = v;
+    if (n <= 2560) {
+        // Cache R' in registers (2560 / 256 = 10 floats/thread) to eliminate the second DRAM read of R.
+        float rv[10];
+        uint idx = 0;
+        for (uint d = tid; d < n; d += 256, ++idx) {
+            float v = r[d];
+            if (a.apply) {
+                v = fma(bo[t * n + d], g, v);
+                r[d] = v;
+            }
+            rv[idx] = v;
+            ss = fma(v, v, ss);
         }
-        ss = fma(v, v, ss);
+        ss = simd_sum(ss);
+        if (lane == 0) part[sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += part[i];
+        const float rs = rsqrt(tot / float(n) + a.eps);
+        device float* o = xn + (t * a.hc + c) * n;
+        device const float* w = w_norm + c * n;
+        idx = 0;
+        for (uint d = tid; d < n; d += 256, ++idx) o[d] = rv[idx] * w[d] * rs;
+    } else {
+        for (uint d = tid; d < n; d += 256) {
+            float v = r[d];
+            if (a.apply) {
+                v = fma(bo[t * n + d], g, v);
+                r[d] = v;
+            }
+            ss = fma(v, v, ss);
+        }
+        ss = simd_sum(ss);
+        if (lane == 0) part[sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += part[i];
+        const float rs = rsqrt(tot / float(n) + a.eps);
+        device float* o = xn + (t * a.hc + c) * n;
+        device const float* w = w_norm + c * n;
+        for (uint d = tid; d < n; d += 256) o[d] = r[d] * w[d] * rs;
     }
-    ss = simd_sum(ss);
-    if (lane == 0) part[sg] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float tot = 0.0f;
-    for (int i = 0; i < 8; ++i) tot += part[i];
-    const float rs = rsqrt(tot / float(n) + a.eps);
-    device float* o = xn + (t * a.hc + c) * n;
-    device const float* w = w_norm + c * n;
-    for (uint d = tid; d < n; d += 256) o[d] = r[d] * w[d] * rs;
 }
 
 // rows: 0 .. hc_lr - 1 = w_down, hc_lr .. hc_lr + hc - 1 = w_inject (both bf16 rows of hc * n_embd).
@@ -129,13 +154,29 @@ kernel void gr_up_f(device const uchar* w_up [[buffer(0)]], device const float* 
     float acc[8];
     for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
     for (int u = li; u < U; u += 4) {
-        float q[UNIT];
-        float4 sc;
-        Dec<F>::run(w, u, q, sc, notab);
-        for (int t = 0; t < GR_NTOK; ++t) {
-            float xs[UNIT], xsum[2] = {0.0f, 0.0f};
-            for (int k = 0; k < UNIT; k += 16) load16(lo + t * int(a.hc_lr) + UNIT * u + k, xs + k);
-            acc[t] += unit_combine<UNIT>(q, sc, xs, xsum);
+        if (F == T_BF16) {
+            device const ushort4* wp = (device const ushort4*)(w + ulong(u) * 32);
+            const float4 q0 = as_type<float4>(uint4(wp[0]) << 16);
+            const float4 q1 = as_type<float4>(uint4(wp[1]) << 16);
+            const float4 q2 = as_type<float4>(uint4(wp[2]) << 16);
+            const float4 q3 = as_type<float4>(uint4(wp[3]) << 16);
+            for (int t = 0; t < GR_NTOK; ++t) {
+                device const float4* xp4 = (device const float4*)(lo + t * int(a.hc_lr) + 16 * u);
+                float4 s = fma(q0, xp4[0], float4(0.0f));
+                s = fma(q1, xp4[1], s);
+                s = fma(q2, xp4[2], s);
+                s = fma(q3, xp4[3], s);
+                acc[t] += (s.x + s.y) + (s.z + s.w);
+            }
+        } else {
+            float q[UNIT];
+            float4 sc;
+            Dec<F>::run(w, u, q, sc, notab);
+            for (int t = 0; t < GR_NTOK; ++t) {
+                float xs[UNIT], xsum[2] = {0.0f, 0.0f};
+                for (int k = 0; k < UNIT; k += 16) load16(lo + t * int(a.hc_lr) + UNIT * u + k, xs + k);
+                acc[t] += unit_combine<UNIT>(q, sc, xs, xsum);
+            }
         }
     }
     for (int t = 0; t < GR_NTOK; ++t) {
@@ -177,3 +218,79 @@ kernel void gr_up_f(device const uchar* w_up [[buffer(0)]], device const float* 
 GRD(8, 8) GRD(8, 4) GRD(4, 4) GRD(4, 2) GRD(16, 16) GRD(16, 8)
 template [[host_name("gr_up")]] kernel decltype(gr_up_f<T_BF16>) gr_up_f<T_BF16>;
 template [[host_name("gr_up_q8")]] kernel decltype(gr_up_f<T_Q8_0>) gr_up_f<T_Q8_0>;
+
+// Vectorized BF16 gr_down processing 2 rows per threadgroup (SG=8, KS=8, grid.x = (hc_lr + hc + 1) / 2):
+// halves xn L1 traffic across 324 rows and replaces generic Dec/unit_combine with direct ushort4->float4 FMAs.
+kernel void gr_down_r2_8_8(device const uchar* w_down [[buffer(0)]], device const uchar* w_inject [[buffer(1)]],
+                           device const float* xn [[buffer(2)]], device float* lo [[buffer(3)]],
+                           device float* inject [[buffer(4)]], constant GrArgs& a [[buffer(5)]],
+                           uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                           ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[8][2][8];
+    const int row0 = int(tg.x) * 2;
+    const int row1 = row0 + 1;
+    const int nrows = int(a.hc_lr + a.hc);
+    const int nin = int(a.hc * a.n_embd);
+    const ulong rb = ulong(nin) * 2;
+    const int r0 = min(row0, nrows - 1);
+    const int r1 = min(row1, nrows - 1);
+    device const uchar* w0 = (r0 < int(a.hc_lr)) ? (w_down + ulong(r0) * rb) : (w_inject + ulong(r0 - int(a.hc_lr)) * rb);
+    device const uchar* w1 = (r1 < int(a.hc_lr)) ? (w_down + ulong(r1) * rb) : (w_inject + ulong(r1 - int(a.hc_lr)) * rb);
+    const int U = nin / 16;
+    const int u0 = int(sg) * U / 8, u1 = (int(sg) + 1) * U / 8;
+    float acc0[8], acc1[8];
+    for (int t = 0; t < GR_NTOK; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+    for (int u = u0 + int(lane); u < u1; u += 32) {
+        device const ushort4* p0 = (device const ushort4*)(w0 + ulong(u) * 32);
+        device const ushort4* p1 = (device const ushort4*)(w1 + ulong(u) * 32);
+        const float4 a0 = as_type<float4>(uint4(p0[0]) << 16);
+        const float4 a1 = as_type<float4>(uint4(p0[1]) << 16);
+        const float4 a2 = as_type<float4>(uint4(p0[2]) << 16);
+        const float4 a3 = as_type<float4>(uint4(p0[3]) << 16);
+        const float4 b0 = as_type<float4>(uint4(p1[0]) << 16);
+        const float4 b1 = as_type<float4>(uint4(p1[1]) << 16);
+        const float4 b2 = as_type<float4>(uint4(p1[2]) << 16);
+        const float4 b3 = as_type<float4>(uint4(p1[3]) << 16);
+        for (int t = 0; t < GR_NTOK; ++t) {
+            device const float4* xp4 = (device const float4*)(xn + t * nin + 16 * u);
+            const float4 x0 = xp4[0], x1 = xp4[1], x2 = xp4[2], x3 = xp4[3];
+            float4 s0 = fma(a0, x0, float4(0.0f));
+            float4 s1 = fma(b0, x0, float4(0.0f));
+            s0 = fma(a1, x1, s0); s1 = fma(b1, x1, s1);
+            s0 = fma(a2, x2, s0); s1 = fma(b2, x2, s1);
+            s0 = fma(a3, x3, s0); s1 = fma(b3, x3, s1);
+            acc0[t] += (s0.x + s0.y) + (s0.z + s0.w);
+            acc1[t] += (s1.x + s1.y) + (s1.z + s1.w);
+        }
+    }
+    for (int t = 0; t < GR_NTOK; ++t) {
+        const float v0 = simd_sum(acc0[t]);
+        const float v1 = simd_sum(acc1[t]);
+        if (lane == 0) {
+            red[sg][0][t] = v0;
+            red[sg][1][t] = v1;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && int(lane) < GR_NTOK) {
+        const int t = int(lane);
+        float v0 = 0.0f, v1 = 0.0f;
+        for (int k = 0; k < 8; ++k) { v0 += red[k][0][t]; v1 += red[k][1][t]; }
+        if (row0 < nrows) {
+            if (row0 < int(a.hc_lr)) {
+                const float z = v0 / float(a.hc);
+                lo[t * int(a.hc_lr) + row0] = z / (1.0f + exp(-z));
+            } else {
+                inject[t * int(a.hc) + row0 - int(a.hc_lr)] = v0;
+            }
+        }
+        if (row1 < nrows) {
+            if (row1 < int(a.hc_lr)) {
+                const float z = v1 / float(a.hc);
+                lo[t * int(a.hc_lr) + row1] = z / (1.0f + exp(-z));
+            } else {
+                inject[t * int(a.hc) + row1 - int(a.hc_lr)] = v1;
+            }
+        }
+    }
+}

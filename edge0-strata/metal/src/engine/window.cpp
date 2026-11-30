@@ -1024,10 +1024,17 @@ void Window::latent_routed(std::vector<mtl::Dispatch>& ds, int layer, int ntok) 
         run("latent_group_reduce", {mtl::Arg::B(latent_labels_, label_offset), mtl::Arg::B(ids_),
              mtl::Arg::B(wts_), mtl::Arg::B(latent_down_), mtl::Arg::B(latent_d_),
              mtl::Arg::B(latent_group_active_)}, (group_rows * args.latent + 127) / 128, 1);
-        const char* u_kernel = du8 ? (verify ? "latent_group_u_q8_4" : narrow ? "latent_group_u_q8_8" : "latent_group_u_q8")
-                                   : (verify ? "latent_group_u_4" : narrow ? "latent_group_u_8" : "latent_group_u");
-        run(u_kernel, {u_weights, mtl::Arg::B(latent_d_),
-             mtl::Arg::B(latent_group_active_), mtl::Arg::B(ye_)}, args.hidden / gate_rows, group_rows);
+        if (ntok > 1 && verify) {
+            // Multi-token U projection: read each group's U weight matrix once across all active tokens.
+            const char* u_kernel = du8 ? "latent_group_u_mt_q8_8" : "latent_group_u_mt_8";
+            run(u_kernel, {u_weights, mtl::Arg::B(latent_d_),
+                 mtl::Arg::B(latent_group_active_), mtl::Arg::B(ye_)}, args.hidden / 16, args.groups);
+        } else {
+            const char* u_kernel = du8 ? (verify ? "latent_group_u_q8_4" : narrow ? "latent_group_u_q8_8" : "latent_group_u_q8")
+                                       : (verify ? "latent_group_u_4" : narrow ? "latent_group_u_8" : "latent_group_u");
+            run(u_kernel, {u_weights, mtl::Arg::B(latent_d_),
+                 mtl::Arg::B(latent_group_active_), mtl::Arg::B(ye_)}, args.hidden / gate_rows, group_rows);
+        }
     } else {
         run(du8 ? "latent_u_q8" : "latent_u", {u_weights, mtl::Arg::B(latent_labels_, label_offset),
              mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::B(latent_down_),
@@ -1065,11 +1072,17 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
     if (fast_verify(ntok)) {
         if (wb == &latent_du_ && ty == ref::Q4_0) {
             L = 8; Rr = 1; S = 4; K = 1;
+        } else if (wb == &latent_du_ && ty == ref::Q8_0) {
+            L = 8; Rr = 2; S = 4; K = 1;
         } else if (!wb && ty == ref::Q8_0) {
             if (n_in == N && n_out == n_vocab_) { L = 1; Rr = 1; S = 2; K = 1; }
             else if (n_in == 6144 && n_out == N) { L = 16; Rr = 2; S = 4; K = 1; }
-            else if (n_in == N && n_out >= 10240) { L = 8; Rr = 1; S = 8; K = 1; }
+            else if (n_in == N && n_out >= 10240) {
+                if (!m5_layout()) { L = 8; Rr = 2; S = 4; K = 1; }
+                else              { L = 8; Rr = 1; S = 8; K = 1; }
+            }
             else if (n_in == N && n_out == 6144) { L = 8; Rr = 2; S = 4; K = 1; }
+            else if (n_in == N && n_out == 640) { L = 32; Rr = 2; S = 4; K = 1; }
         }
     }
     const std::string fn = "gemv_" + std::to_string(ty) + "_" + std::to_string(L) + "_" + std::to_string(Rr) + "_" +
@@ -1126,11 +1139,12 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     const bool q8 = is_q8(tdn) && is_q8(tup);
     const bool injf = q8 && !final_ && !q8off_.count(tin.name) && tin.type == ref::F32;
     mtl::Dispatch d2;
-    const char* dn = injf ? "gr_down_q8f_8_8" : q8 ? "gr_down_q8_8_8" : "gr_down_8_8";
+    const bool bf16_r2 = !q8 && !injf;
+    const char* dn = injf ? "gr_down_q8f_8_8" : q8 ? "gr_down_q8_8_8" : "gr_down_r2_8_8";
     d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), std::string(dn) + "#" + std::to_string(ntok));
     d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
                mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
-    d2.grid[0] = LR + HC;
+    d2.grid[0] = bf16_r2 ? (LR + HC + 1) / 2 : (LR + HC);
     d2.tg[0] = 256;
     push(ds, d2);
     mtl::Dispatch d3;

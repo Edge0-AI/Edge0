@@ -29,8 +29,10 @@ kernel void gemv(device const uchar* W [[buffer(0)]], device const float* xp [[b
     constexpr int UNIT = fmt<F>::UNIT, RS = SG / KS, RG = 32 / LPR;
     threadgroup uint tab[fmt<F>::TAB];
     threadgroup float red[KS > 1 ? KS * RS * RG * NR * 8 : 1];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int ks = sg / RS, rs = sg % RS;
     const int li = lane % LPR;
     const int lrow0 = (rs * RG + lane / LPR) * NR;
@@ -43,7 +45,38 @@ kernel void gemv(device const uchar* W [[buffer(0)]], device const float* xp [[b
     device const uchar* rp[NR];
     for (int r = 0; r < NR; ++r) rp[r] = W + (ulong)min(row0 + r, int(a.n_out) - 1) * a.row_bytes;
     const int s16n = int(a.n_in) / 16;
-    if (gemv_probe == 3) {
+    if (F == T_Q8_0 && LPR > 1 && gemv_probe == 0) {
+        // M2-friendly Q8_0 multi-token GEMV:
+        // - Unpack int8 weights ONCE per unit into exact lossless half4[8] (half the regs of float[32])
+        // - Stream float4 x (4 regs instead of 32) with float4 s[NR] accumulators (full 4-way FMA ILP)
+        // - Apple GPU converts half4 -> float4 in the FMA operand modifier at zero extra cost
+        // - Guard LPR > 1 so LPR=1 LM-head stays on its optimal scalar-row path
+        for (int u = u0 + li; u < u1; u += LPR) {
+            half4 q[NR][8];
+            float sc[NR];
+            for (int r = 0; r < NR; ++r) {
+                device const uchar* b = rp[r] + (ulong)u * 34;
+                sc[r] = float(*(device const half*)b);
+                device const ushort* p = (device const ushort*)(b + 2);
+                for (int k = 0; k < 8; ++k) {
+                    const char2 c0 = as_type<char2>(p[2 * k]);
+                    const char2 c1 = as_type<char2>(p[2 * k + 1]);
+                    q[r][k] = half4(half(c0.x), half(c0.y), half(c1.x), half(c1.y));
+                }
+            }
+            for (int t = 0; t < NTOK; ++t) {
+                device const float4* xp4 = (device const float4*)(xp + t * int(a.x_stride) + u * 32);
+                float4 s[NR];
+                for (int r = 0; r < NR; ++r) s[r] = float4(0.0f);
+                for (int k = 0; k < 8; ++k) {
+                    const float4 xv = xp4[k];
+                    for (int r = 0; r < NR; ++r) s[r] = fma(float4(q[r][k]), xv, s[r]);
+                }
+                for (int r = 0; r < NR; ++r)
+                    acc[r][t] = fma(sc[r], (s[r].x + s[r].y) + (s[r].z + s[r].w), acc[r][t]);
+            }
+        }
+    } else if (gemv_probe == 3) {
         // rows outer, tokens inner: one row's decoded unit in registers at a time (x re-read per row from L1)
         for (int u = u0 + li; u < u1; u += LPR)
             for (int r = 0; r < NR; ++r) {
