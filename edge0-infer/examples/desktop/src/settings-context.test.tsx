@@ -19,9 +19,9 @@ function field(draft: ContextDraft, change: (draft: ContextDraft) => void = noop
 const html = (draft: ContextDraft, running?: RunningContext) => renderToStaticMarkup(field(draft, noop, running));
 const button = (node: ReactNode, label: string) => elements(node).find(element => element.type === 'button' && text(element.props.children) === label)!;
 
-it('shows the six choices with the saved one selected, and Model default for settings without one', () => {
-  expect(contextPresets.map(([, label]) => label)).toEqual(['Model default', '16K', '32K', '64K', '128K', 'Custom']);
-  expect(defaultSettings.context).toBeNull();
+it('shows the eight choices with the saved one selected, and 512K as default', () => {
+  expect(contextPresets.map(([, label]) => label)).toEqual(['Model default', '16K', '32K', '64K', '128K', '256K', '512K', 'Custom']);
+  expect(defaultSettings.context).toBe(524288);
   for (const [value, label] of contextPresets) {
     const draft = value === 'custom' ? { choice: 'custom', text: '192' } : contextDraft(value === '' ? null : Number(value));
     expect(draft.choice).toBe(value);

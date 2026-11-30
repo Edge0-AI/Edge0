@@ -16,12 +16,12 @@
     "--expert-profile",
     "${MODEL_DIR}/profile.bin",
     "--expert-cache",
-    "64",
+    "25000",
     "--mmap-experts",
     "--prefill",
     "auto",
     "--max-context",
-    "32768",
+    "524288",
     "--spec",
     "4",
     "--suffix-draft",
@@ -29,7 +29,18 @@
     "--mtp",
     "${MODEL_DIR}/mtp",
     "--spec-min-p",
-    "0.5"
+    "0.5",
+    "--rope-scaling",
+    "yarn",
+    "--rope-scale",
+    "2",
+    "--kv",
+    "int8",
+    "--prompt-cache",
+    "24",
+    "--conversation-cache-mib",
+    "16384",
+    "--prompt-cache-tail"
   ],
   "env": {
     "STRATA_METAL_LATENT": "1",
@@ -67,5 +78,10 @@
         "${MODEL_DIR}/mtp-q2_0.gguf"
       ]
     }
-  ]
+  ],
+  "effort_position": "end",
+  "reasoning_loop_recovery": false,
+  "sampling": {
+    "presence_penalty": 1.0
+  }
 }
