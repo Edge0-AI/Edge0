@@ -56,11 +56,28 @@ class Edge0Adapter final : public Adapter {
             return Error{ErrorCategory::invalid_argument,"expert_slots is invalid with resident experts"};
         std::size_t capacity=0, expert_count=0;
         std::optional<ModelDefinition> definition;
+        auto base=assets.find("base");
+        if(base==assets.end()) return Error{ErrorCategory::incompatible,"Missing weight role: base"};
+        auto layers=read_metadata<std::uint32_t>(base->second.metadata,"qwen3next.block_count");
+        if(!layers) return layers.error();
+        if(!*layers.value()) return Error{ErrorCategory::incompatible,"Invalid block count"};
+        // Android CPU has cheap segment boundaries and waits mainly for late-layer experts.
+        // Metal submits and waits for each extra graph, slowing decode by 24-37%. Mac CPU
+        // boundaries are cheap, but its waits occur elsewhere and splitting has no measurable effect.
+#if defined(__ANDROID__)
+        constexpr auto default_tail_segment="4";
+#else
+        constexpr auto default_tail_segment="0";
+#endif
+        const auto tail_segment=parse_count(option("tail_segment",default_tail_segment));
+        if(!tail_segment || tail_segment.value()>*layers.value())
+            return Error{ErrorCategory::invalid_argument,"tail_segment must be an integer from zero to the block count"};
+        if(options.count("tail_segment") && option("routing","predicted")=="actual")
+            return Error{ErrorCategory::invalid_argument,"tail_segment is invalid with actual routing"};
         if (mode=="slots") {
-            auto base=assets.find("base");
-            if(base==assets.end()) return Error{ErrorCategory::incompatible,"Missing weight role: base"};
             definition=ModelDefinition{};
-            for(const auto& entry:std::vector<std::pair<std::string,std::string>>{{"n_layer","block_count"},{"n_expert","expert_count"},{"top_k","expert_used_count"}}) {
+            definition->parameters["n_layer"]=*layers.value();
+            for(const auto& entry:std::vector<std::pair<std::string,std::string>>{{"n_expert","expert_count"},{"top_k","expert_used_count"}}) {
                 auto value=read_metadata<std::uint32_t>(base->second.metadata,"qwen3next."+entry.second);
                 if(!value) return value.error();
                 if(!*value.value()) return Error{ErrorCategory::incompatible,"Invalid expert metadata"};
@@ -89,6 +106,7 @@ class Edge0Adapter final : public Adapter {
                                 {"prefill_read", {"used","layer","ahead","auto"}, "auto"},
                                 {"prefill_ahead_min_tokens", {}, "3000", true},
                                 {"expert_read", {"cached","direct"}, "cached"}};
+        if(routing=="predicted") result.configuration.push_back({"tail_segment",{},default_tail_segment});
         if (mode=="slots") {
             result.configuration.push_back({"expert_slots",{},std::to_string(definition->parameters.at("top_k"))});
             result.pools.resize(definition->parameters.at("n_layer"));

@@ -82,6 +82,14 @@ int main(int argc, char **) {
         }
         auto slots=test::take(adapter.describe_weight_storage(v,{{"routing","actual"},{"prefill_read","used"}}));
         auto resident=test::take(adapter.describe_weight_storage(v,{{"routing","actual"},{"experts","resident"}}));
+        for(const auto* mode:{"slots","resident"}) {
+            for(const auto* value:{"-1","abc","4.5",full?"41":"9"}) {
+                auto invalid=adapter.describe_weight_storage(v,{{"experts",mode},{"tail_segment",value}});
+                CHECK(!invalid && invalid.error().category==ErrorCategory::invalid_argument);
+            }
+        }
+        auto conflict=adapter.describe_weight_storage(v,{{"routing","actual"},{"tail_segment","2"}});
+        CHECK(!conflict && conflict.error().category==ErrorCategory::invalid_argument);
         CHECK(slots.pools.size()==(full?40:8) && slots.temporary.size()==3);
         CHECK(slots.resident.size()+slots.pools.size()*3==resident.resident.size());
         for(const auto& pool:slots.pools) {
@@ -113,6 +121,14 @@ int main(int argc, char **) {
         error(adapter.describe_weight_storage(v,{{"prefill_read","bad"}}),ErrorCategory::invalid_argument,"Invalid");
         for(const auto* routing:{"predicted"}) {
             auto routed=test::take(adapter.describe_weight_storage(v,{{"routing",routing}}));
+            const auto tail=std::find_if(routed.configuration.begin(),routed.configuration.end(),
+                [](const auto& item) { return item.name=="tail_segment"; });
+            CHECK(tail!=routed.configuration.end());
+#if defined(__ANDROID__)
+            CHECK(tail->default_value=="4");
+#else
+            CHECK(tail->default_value=="0");
+#endif
             CHECK(routed.resident.size()==slots.resident.size()+(full?99:18));
         }
         error(adapter.describe_weight_storage(v,{{"routing","prefetch"}}),ErrorCategory::invalid_argument,"routing");

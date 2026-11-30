@@ -3,6 +3,8 @@
 #include "model/loading.h"
 #include "tests/support/runtime.h"
 #include <cstdlib>
+#include <cstring>
+#include <string_view>
 #include <thread>
 #include <set>
 using namespace edge0;
@@ -30,10 +32,11 @@ struct Run {
     WeightActivity activity;
 };
 Run run(const std::shared_ptr<exec::Backend>& backend,const std::string& root,const std::string& mode,
-        bool resident=false,bool discontinuous=false) {
+        const char* tail_segment=nullptr,bool resident=false,bool discontinuous=false) {
     exec::Budget budget(1024ULL*1024*1024);Run result;
     model::LoadRequest load;load.directory=root;load.device=ggml_backend_dev_name(ggml_backend_get_device(backend->handle()));
     load.options={{"routing",mode},{"experts",resident?"resident":"slots"}};
+    if(tail_segment) load.options["tail_segment"]=tail_segment;
     auto model=take(model::load(load,{&edge::adapter()},budget,{{load.device,backend}}));
     // Read actual reservations from the role's storage, once per allocation.
     std::set<const exec::Buffer*> allocations;
@@ -67,7 +70,9 @@ Run run(const std::shared_ptr<exec::Backend>& backend,const std::string& root,co
             const bool first=step==0 || (discontinuous && step==2);
             const std::size_t expected=mode=="actual"?136:first?328:232;
             CHECK(output->readback_bytes()==expected);
-            CHECK(output->decode_timing()->segments==(mode=="predicted" && !first?3:9));
+            // tiny-a has two leading segments and six remaining layers.
+            const std::size_t predicted_segments=tail_segment && std::string_view(tail_segment)=="2"?5:3;
+            CHECK(output->decode_timing()->segments==(mode=="predicted" && !first?predicted_segments:9));
             result.tokens.push_back(choice.token);
             result.logits.push_back(take(output->logits()));
         }
@@ -180,7 +185,16 @@ int main(int argc,char** argv) {
     for(const auto* mode:{"predicted"}) for(bool tail:{false,true}) failing(backend,root,mode,tail);
     for(const auto* mode:{"predicted"}) for(bool unwind:{false,true}) failure_before_end(backend,root,mode,unwind);
     auto actual=run(backend,root,"actual");
-    auto predicted=run(backend,root,"predicted"),resident=run(backend,root,"predicted",true);
+    auto predicted=run(backend,root,"predicted","0"),resident=run(backend,root,"predicted","0",true);
+    const auto split=run(backend,root,"predicted","2");
+    CHECK(split.logits.size()==predicted.logits.size());
+    for(std::size_t step=0;step<split.logits.size();++step) {
+        CHECK(split.logits[step].size()==predicted.logits[step].size());
+        CHECK(std::memcmp(split.logits[step].data(),predicted.logits[step].data(),
+                          split.logits[step].size()*sizeof(float))==0);
+    }
+    CHECK(split.tokens==predicted.tokens);
+    CHECK(split.activity.prefetch.late==0);
     CHECK(actual.activity.prefetch.initiated==0 && actual.activity.prefetch.bytes==0 && actual.activity.prefetch.tail_bytes==0);
     CHECK(predicted.activity.prefetch.initiated==32*6*4 && predicted.activity.prefetch.tail_bytes>0);
     CHECK(predicted.tokens==resident.tokens);
@@ -188,7 +202,7 @@ int main(int argc,char** argv) {
     if(!metal) {CHECK(actual.logits.front()==predicted.logits.front());CHECK(predicted.logits==resident.logits);}
     else for(std::size_t step=0;step<predicted.logits.size();++step) for(std::size_t i=0;i<predicted.logits[step].size();++i)
         CHECK(std::abs(predicted.logits[step][i]-resident.logits[step][i])<=1e-3);
-    auto gaps=run(backend,root,"predicted",false,true);
+    auto gaps=run(backend,root,"predicted","0",false,true);
     CHECK(gaps.activity.prefetch.discarded==1);
     std::cout<<"32-step routing: byte counts, segments, slots/resident, steady ledger, finish/reset/release, position gaps passed\n";
     std::cout<<"ledger actual="<<actual.ledger[2]<<" predicted="<<predicted.ledger[2]<<'\n';
