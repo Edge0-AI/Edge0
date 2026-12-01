@@ -3169,6 +3169,18 @@ def card_roles_lines(cfg: dict) -> list[str]:
     return out
 
 
+def config_exe(exe: str, cwd: str | None) -> str:
+    """The engine path a config's "exe" names.  A relative path is the config's cwd's (Windows' CreateProcess resolves
+    "engine/strata.exe" against nothing it is told about, WinError 2).  A bare name such as "strata" with no file of that
+    name in cwd is looked up on PATH, as a shell would: a model folder's launcher puts the engine's directory there."""
+    if os.path.isabs(exe):
+        return exe
+    local = os.path.abspath(os.path.join(cwd or ".", exe))
+    if os.path.exists(local) or os.path.basename(exe) != exe:
+        return local
+    return shutil.which(exe) or local
+
+
 def engine_binary(exe: str, cfg: dict | None = None) -> str:
     """The file that holds the engine's own option strings, for a feature check that reads it.  The Intel launcher
     (sycl/serve/strata-sycl.sh) is a shell script that runs its repo's STRATA_SYCL_BIN (default build-sycl-aot/strata)
@@ -9328,12 +9340,10 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         elif len(gpu_list(cfg)) > 1:
             print(f"[strata] GPUs {gpu_list(cfg)}: the later card(s) serve as the peer expert tier (--peer-device)",
                   flush=True)
-        # a relative "exe" is the config's cwd's: Windows' CreateProcess resolves "engine/strata.exe" against nothing
-        # it is told about (WinError 2), so it is made absolute here
         if engine_component.is_reference(cfg["exe"]):      # "component:strata-engine": the engine package for this PC
             exe = _component_exe(cfg["exe"], cfg)
         else:
-            exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
+            exe = config_exe(cfg["exe"], cfg.get("cwd"))
         try:
             silence = engine_silence_s(cfg)             # #481: checked before the (minutes-long) start
             apply_ready_timeout(cfg)
