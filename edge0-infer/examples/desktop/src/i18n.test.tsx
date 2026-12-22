@@ -1,6 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it } from 'vitest';
+import { Models } from './pages/Models';
 import { LoadingBanner } from './loading-banner';
 import { LangProvider, resolveLang, translate } from './i18n';
 
@@ -26,4 +27,18 @@ it('renders a component in Russian under the provider, and in English without it
   const banner = () => createElement(LoadingBanner, { unloading: true, cancel: noop });
   expect(renderToStaticMarkup(createElement(LangProvider, { lang: 'ru' }, banner()))).toContain('Выгрузка модели…');
   expect(renderToStaticMarkup(banner())).toContain('Unloading model…');   // the context defaults to English
+});
+
+it('translates model actions and the removal guard while preserving model identifiers', () => {
+  const noop = () => {};
+  const html = renderToStaticMarkup(createElement(Models, {
+    lang: 'ru', assets: [{ path: '/local/weights', model_id: 'example-7b', ok: true, detail: '' }],
+    activePath: '/local/weights', disabled: false, load: noop, unload: noop, chat: noop,
+    refresh: noop, add: noop, remove: noop,
+  }));
+  expect(html).toContain('example-7b');
+  expect(html).toContain('/local/weights');
+  expect(html).toContain('Открыть чат');
+  expect(html).toContain('Сначала выгрузите модель');
+  expect(html).not.toContain('Unload');
 });

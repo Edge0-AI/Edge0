@@ -4,6 +4,10 @@ A Tauri 2 + React application for macOS and Windows. The Rust host owns an
 `edge0-infer serve` child process; the frontend talks to its loopback HTTP API
 through the Tauri HTTP plugin. No model assets or engine executable are bundled.
 
+Choose Russian in Settings to manage local models in Russian, including loading,
+unloading, changing the default and confirming removal. Model names and paths
+are displayed as stored. The download panel remains in English.
+
 ## Toolchains
 
 - Node.js 26.3.1 with npm 12.1.0 tested on macOS; Node.js 24.15 with npm 11.12
