@@ -31,6 +31,8 @@
 
 <p align="center"><a href="#news">动态</a> · <a href="#about">关于</a> · <a href="#models">模型</a> · <a href="#quality">能力评测</a> · <a href="#benchmark">性能测试</a> · <a href="#getting-started">快速开始</a></p>
 
+<p align="center"><a href="https://edge0.ai/">Edge0 website</a></p>
+
 <br>
 
 <a name="news"></a>

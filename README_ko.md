@@ -31,6 +31,8 @@
 
 <p align="center"><a href="#news">뉴스</a> · <a href="#about">소개</a> · <a href="#models">모델</a> · <a href="#quality">품질</a> · <a href="#benchmark">벤치마크</a> · <a href="#getting-started">시작하기</a></p>
 
+<p align="center"><a href="https://edge0.ai/">Edge0 website</a></p>
+
 <br>
 
 ## 뉴스

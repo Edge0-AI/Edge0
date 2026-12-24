@@ -31,6 +31,8 @@
 
 <p align="center"><a href="#news">News</a> · <a href="#about">About</a> · <a href="#models">Models</a> · <a href="#quality">Quality</a> · <a href="#benchmark">Benchmark</a> · <a href="#getting-started">Getting started</a></p>
 
+<p align="center"><a href="https://edge0.ai/">Edge0 website</a></p>
+
 <br>
 
 ## News
