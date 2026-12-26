@@ -92,6 +92,48 @@ until it is ready, and only then prints the `Listening:` line. It acts as a prox
   SIGINT/SIGTERM stop acceptance, wait up to 60 seconds for forwarded requests to
   finish, then stop edge0-strata (SIGTERM, then SIGKILL after 60 seconds).
 
+### OpenCode with a delegated model
+
+Use the address on the `Listening:` line from `edge0-infer serve`. Run
+`curl http://127.0.0.1:8000/v1/models` with that host and port. For example,
+if `data[0]` reports `id` as `edge0_145b` and `context_length` as `131072`,
+use this `opencode.jsonc` in your project for OpenCode 2.3.0 on loopback.
+
+```json
+{
+  "providers": {
+    "edge0": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:8000/v1", "apiKey": "local" },
+      "models": {
+        "edge0_145b": { "limit": { "context": 131072, "output": 4096 } }
+      }
+    }
+  },
+  "model": "edge0/edge0_145b"
+}
+```
+
+If you set `--alias`, change both the key under `models` and the suffix of
+`model`. Match `limit.context` to the served context. If `context_length` is
+`null`, check the engine's configured limit.
+
+To test the server directly from the repository root, pass the same address
+(without `/v1`), alias and context to `strata connect`.
+
+```bash
+python3 edge0-strata/strata.py connect opencode --url http://127.0.0.1:8000 \
+  --model edge0_145b --context 131072 --check --output json
+```
+
+The config preview uses the `provider` syntax tested with OpenCode 1.19.3.
+`--check` sends two non-streaming requests to test a prompt and a tool call.
+It doesn't run OpenCode or read your project config. If the check passes but
+OpenCode prints a call as text, inspect the agent turn on `/v1/chat/completions`.
+Look for the tool in the request's `tools` and for `choices[].delta.tool_calls`
+in the stream (`choices[].message.tool_calls` without streaming). A call
+written only in `content` is plain text.
+
 ## Request compatibility
 
 Unknown fields are rejected with 400, including unknown nested control fields.
