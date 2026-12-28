@@ -42,6 +42,38 @@ The token-count endpoint uses the same input rules as Messages, with optional `m
 and no `stream`. It returns `{"input_tokens": N}` without taking the generation gate,
 creating a session, changing its state, or entering request counters (401s are recorded).
 
+### Check a native model without starting generation
+
+After the server prints `Listening:`, run this Python 3 example on the same
+machine. Use the port from that line if you passed `--port 0`. The example
+reads the loaded alias instead of assuming the model directory name matches it.
+It needs no SDK and can run while another client is generating.
+
+```python
+import json
+from urllib.request import Request, urlopen
+
+base = "http://127.0.0.1:8000"
+with urlopen(base + "/v1/models", timeout=10) as response:
+    alias = json.load(response)["data"][0]["id"]
+
+payload = {"model": alias, "messages": [{"role": "user", "content": "Hello"}]}
+request = Request(
+    base + "/v1/messages/count_tokens",
+    data=json.dumps(payload).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+)
+with urlopen(request, timeout=10) as response:
+    print(alias, json.load(response)["input_tokens"])
+```
+
+The output is the alias followed by the prompt token count, including the
+model's chat template. To check a longer conversation, replace `messages`
+with the full history you plan to send. Omit `stream` even if the eventual
+generation request will stream. A native `context_length_exceeded` response
+means the input alone exceeds the available context. A successful count does
+not reserve space for the reply.
+
 ## Delegated models
 
 A model directory whose `model.json` has no `format_version` (so it is not an Edge0 asset manifest) and has a registered delegated `model_name`, such
